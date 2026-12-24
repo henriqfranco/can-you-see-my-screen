@@ -877,13 +877,14 @@ dependencies = [
 
 [[package]]
 name = "can-you-see-my-screen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
  "blake3",
  "bytes",
  "cpal",
+ "embed-resource",
  "fast_image_resize",
  "futures-util",
  "gpui",

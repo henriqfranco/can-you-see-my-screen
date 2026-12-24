@@ -8,6 +8,8 @@ mod room;
 mod ui;
 mod video;
 
+use std::sync::Arc;
+
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, black, px, rgb, rgba, size, white};
 use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 
@@ -71,6 +73,10 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1120.), px(720.)), cx))),
             window_min_size: Some(size(px(720.), px(520.))),
             app_id: Some("can-you-see-my-screen".into()),
+            // Only X11 uses this one: Windows takes the icon from the program and Wayland from the applications menu.
+            icon: image::load_from_memory(include_bytes!("../assets/icon.png"))
+                .ok()
+                .map(|icon| Arc::new(icon.into_rgba8())),
             ..TitleBar::window_options()
         };
         let window = cx.open_window(options, |window, cx| {

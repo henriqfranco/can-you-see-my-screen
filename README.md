@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-inverted.png">
+  <img src="assets/logo.png" alt="" width="128">
+</picture>
+
 # Can you see my screen?
 
 Share your screen with friends while you talk on Discord. No accounts: type a name and create a room, or join a
@@ -14,7 +19,8 @@ Get the latest version from the [releases page](../../releases/latest).
 your PC" the first time: click **More info**, then **Run anyway**.
 
 **Linux** (Ubuntu 24.04 or newer, or another distribution from the same period, with PipeWire): extract and run
-`./can-you-see-my-screen`.
+`./can-you-see-my-screen`. To have it in the applications menu, with its icon, run `./install.sh` once for each version
+you download.
 
 ## Use
 

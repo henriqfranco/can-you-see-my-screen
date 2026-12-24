@@ -1,6 +1,6 @@
 [package]
 name = "can-you-see-my-screen"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Share your screen with friends, with sound but without the Discord voices"
 license = "MIT"
@@ -15,7 +15,7 @@ gpui = "0.3"
 gpui-component = "1.1"
 gpui-kit-assets = "1.1"
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 iroh = "1.7"
 openh264 = "0.9"
 openh264-sys2 = "0.9"
@@ -34,6 +34,9 @@ pipewire = "0.10"
 wasapi = "0.28"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 windows-capture = "2"
+
+[build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 strip = true

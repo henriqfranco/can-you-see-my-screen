@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, Window, actions, black, div, img, prelude::FluentBuilder as _, px, white,
+    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, Window, actions, black, div, img, prelude::FluentBuilder as _,
+    px, white,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _,
@@ -37,6 +38,7 @@ pub struct Main {
     volume: Volume,
     volume_slider: Entity<SliderState>,
     focus: FocusHandle,
+    logo: Arc<Image>,
     connecting: Option<Connecting>,
     error: Option<SharedString>,
     session: Option<Session>,
@@ -101,6 +103,7 @@ impl Main {
             volume,
             volume_slider,
             focus: cx.focus_handle(),
+            logo: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/logo-inverted.png").to_vec())),
             connecting: None,
             error: None,
             session: None,
@@ -351,7 +354,7 @@ impl Main {
 
     // ------------------------------------------------------------ drawing
 
-    fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_home(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.connecting.is_some();
         let muted = cx.theme().muted_foreground;
         let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
@@ -359,6 +362,10 @@ impl Main {
             v_flex()
                 .w(px(360.))
                 .gap_6()
+                // In a short window, the fields need the space more than the logo.
+                .when(window.viewport_size().height >= px(700.), |view| {
+                    view.child(img(self.logo.clone()).w(px(128.)).h(px(113.)))
+                })
                 .child(
                     v_flex()
                         .gap_1()
@@ -591,7 +598,7 @@ impl Render for Main {
             }))
             .when(!fullscreen, |view| view.child(TitleBar::new()))
             .map(|view| match &self.session {
-                None => view.child(self.render_home(cx)),
+                None => view.child(self.render_home(window, cx)),
                 Some(session) => view.child(
                     h_flex()
                         .flex_1()

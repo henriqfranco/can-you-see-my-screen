@@ -39,9 +39,9 @@ jobs:
         run: |
           mkdir dist
           python3 scripts/third_party_licenses.py > dist/THIRD_PARTY_LICENSES.txt
-          cp LICENSE target/release/can-you-see-my-screen target/x86_64-pc-windows-gnu/release/can-you-see-my-screen.exe dist/
+          cp LICENSE target/release/can-you-see-my-screen target/x86_64-pc-windows-gnu/release/can-you-see-my-screen.exe scripts/install.sh assets/icon.png dist/
           cd dist
-          tar -czf can-you-see-my-screen-linux-x86_64.tar.gz can-you-see-my-screen LICENSE THIRD_PARTY_LICENSES.txt
+          tar -czf can-you-see-my-screen-linux-x86_64.tar.gz can-you-see-my-screen install.sh icon.png LICENSE THIRD_PARTY_LICENSES.txt
           zip -9 can-you-see-my-screen-windows-x86_64.zip can-you-see-my-screen.exe LICENSE THIRD_PARTY_LICENSES.txt
 
       - name: Publish
