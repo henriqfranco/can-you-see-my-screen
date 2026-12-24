@@ -1,6 +1,9 @@
 //! The app's two screens: home (name, create, join) and room.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 use anyhow::Result;
 use gpui::{
@@ -13,10 +16,12 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputEvent, InputState},
     notification::Notification,
     slider::{Slider, SliderEvent, SliderState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -27,7 +32,7 @@ use crate::{
     awake::Awake,
     capture::{self, Capture, Event},
     room::{self, Down, Id, Incoming, Peer, RT, Room, Up},
-    video::{self, Streamer},
+    video::{self, Quality, Streamer},
 };
 
 actions!(room, [ToggleFullscreen, ExitFullscreen]);
@@ -37,6 +42,8 @@ pub struct Main {
     code: Entity<InputState>,
     volume: Volume,
     volume_slider: Entity<SliderState>,
+    quality: Quality,
+    share_sound: Arc<AtomicBool>,
     focus: FocusHandle,
     logo: Arc<Image>,
     connecting: Option<Connecting>,
@@ -102,6 +109,8 @@ impl Main {
             code,
             volume,
             volume_slider,
+            quality: Quality::default(),
+            share_sound: Arc::new(AtomicBool::new(true)),
             focus: cx.focus_handle(),
             logo: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/logo-inverted.png").to_vec())),
             connecting: None,
@@ -219,6 +228,7 @@ impl Main {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
+        window.close_dialog(cx);
         self.close_room();
         cx.notify();
     }
@@ -281,8 +291,8 @@ impl Main {
         let Some(session) = &mut self.session else { return };
         let out = session.room.out.clone();
         let (events, mut happened) = mpsc::unbounded_channel();
-        let streamer = Streamer::start(out.video, events.clone());
-        let audio = match AudioInput::new(out.audio) {
+        let streamer = Streamer::start(self.quality, out.video, events.clone());
+        let audio = match AudioInput::new(self.share_sound.clone(), out.audio) {
             Ok(audio) => audio,
             Err(error) => return window.push_notification(Notification::error(error.to_string()), cx),
         };
@@ -339,6 +349,96 @@ impl Main {
             session.room.out.control.send(Up::Sharing(false)).ok();
         }
         cx.notify();
+    }
+
+    fn set_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        self.quality = quality;
+        if let Some(Session { sharing: Sharing::Live { streamer, .. }, .. }) = &self.session {
+            streamer.set_quality(quality);
+        }
+        cx.notify();
+    }
+
+    /// Opens before sharing, to pick the quality, and again while sharing, to change it.
+    fn open_share_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let main = cx.entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let this = main.read(cx);
+            let live = this.session.as_ref().is_some_and(|s| matches!(s.sharing, Sharing::Live { .. }));
+            let Quality { height, fps } = this.quality;
+            let muted = cx.theme().muted_foreground;
+            let note = |text: SharedString| div().text_xs().text_color(muted).child(text);
+            let choice = |quality: Quality, name: String, hint: &'static str| {
+                let chosen = quality == this.quality;
+                Button::new(SharedString::from(format!("{name} {hint}")))
+                    .map(|button| if chosen { button.primary() } else { button.outline() })
+                    .w(px(144.))
+                    .h(px(56.))
+                    .accessibility_label(format!("{name}, {hint}"))
+                    .aria_selected(chosen)
+                    .child(v_flex().items_center().child(name).child(div().text_xs().opacity(0.75).child(hint)))
+                    .on_click(window.listener_for(&main, move |this, _, _, cx| this.set_quality(quality, cx)))
+            };
+            let sizes = [(720, "Slow internet"), (1080, "Recommended"), (1440, "For larger screens")]
+                .map(|(height, hint)| choice(Quality { height, fps }, format!("{height}p"), hint));
+            let rates = [(15, "Documents"), (30, "Everyday use"), (60, "Games and video")]
+                .map(|(fps, hint)| choice(Quality { height, fps }, format!("{fps} FPS"), hint));
+            let upload = this.quality.bitrate().div_ceil(1_000_000);
+            dialog
+                .w(px(480.))
+                .bg(cx.theme().popover)
+                .title(if live { "Sharing options" } else { "Share your screen" })
+                .child(
+                    v_flex()
+                        .pt_3()
+                        .gap_5()
+                        .text_sm()
+                        .child(v_flex().gap_2().child("Resolution").child(h_flex().gap_2().children(sizes)))
+                        .child(v_flex().gap_2().child("Frames per second").child(h_flex().gap_2().children(rates)))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .child("Share your computer's sound")
+                                        .child(note("Discord's sound is always left out.".into())),
+                                )
+                                .child(
+                                    Switch::new("sound")
+                                        .checked(this.share_sound.load(Relaxed))
+                                        .accessibility_label("Share your computer's sound")
+                                        .on_change(window.listener_for(&main, |this, on: &bool, _, cx| {
+                                            this.share_sound.store(*on, Relaxed);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(note(format!("Uses about {upload} Mbps of internet for each friend watching.").into())),
+                )
+                .footer(if live {
+                    DialogFooter::new().child(
+                        Button::new("done").primary().label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                } else {
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cancel")
+                                .outline()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("choose")
+                                .primary()
+                                .icon(Icon::from(IconName::ScreenShare))
+                                .label("Choose screen or window")
+                                .on_click(window.listener_for(&main, |this, _, window, cx| {
+                                    window.close_dialog(cx);
+                                    this.start_sharing(window, cx);
+                                })),
+                        )
+                })
+        });
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,6 +549,19 @@ impl Main {
             .child(
                 v_flex()
                     .gap_2()
+                    .when(matches!(session.sharing, Sharing::Live { .. }), |view| {
+                        let Quality { height, fps } = self.quality;
+                        let sound = if self.share_sound.load(Relaxed) { "" } else { ", no sound" };
+                        view.child(
+                            Button::new("options")
+                                .outline()
+                                .w_full()
+                                .icon(Icon::from(IconName::Settings2))
+                                .label(format!("{height}p, {fps} FPS{sound}"))
+                                .tooltip("Change how you share")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_share_options(window, cx))),
+                        )
+                    })
                     .child(match session.sharing {
                         Sharing::Live { .. } => Button::new("stop")
                             .danger()
@@ -464,7 +577,7 @@ impl Main {
                             .loading(matches!(session.sharing, Sharing::Choosing { .. }))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.session.as_ref().is_some_and(|s| matches!(s.sharing, Sharing::No)) {
-                                    this.start_sharing(window, cx)
+                                    this.open_share_options(window, cx)
                                 }
                             })),
                     })

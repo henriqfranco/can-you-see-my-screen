@@ -32,11 +32,29 @@ use crate::{
     room::{Id, Up, VideoFrame},
 };
 
-const MAX_WIDTH: u32 = 1920;
-const MAX_HEIGHT: u32 = 1080;
-const FPS: u32 = 60;
-const MAX_BITRATE: u32 = 10_000_000;
+const MAX_FPS: u32 = 60;
 const MIN_BITRATE: u32 = 1_500_000;
+
+/// What the person picks before sharing, and can change while sharing.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Quality {
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self { height: 1080, fps: MAX_FPS }
+    }
+}
+
+impl Quality {
+    /// What the encoder aims for: 10 Mbps for 1080p at 60 fps. Half the pixels need more than half the bits to look as good.
+    pub fn bitrate(self) -> u32 {
+        let load = (self.height as f64 / 1080.0).powi(2) * self.fps as f64 / 60.0;
+        (load.powf(0.75) * 10_000_000.0) as u32
+    }
+}
 
 /// A picture as the system hands it over, without copying: 4 bytes per pixel.
 pub struct RawFrame<'a> {
@@ -67,17 +85,31 @@ impl YUVSource for Yuv {
     }
 }
 
-/// The largest size up to 1080p with the same proportions, always even, as H.264 requires.
-fn fit(width: u32, height: u32) -> (u32, u32) {
-    let scale = (MAX_WIDTH as f64 / width as f64).min(MAX_HEIGHT as f64 / height as f64).min(1.0);
+/// The largest size up to the chosen one with the same proportions, always even, as H.264 requires.
+fn fit(width: u32, height: u32, max_height: u32) -> (u32, u32) {
+    let max_width = max_height as f64 * 16.0 / 9.0;
+    let scale = (max_width / width as f64).min(max_height as f64 / height as f64).min(1.0);
     let even = |n: u32| (((n as f64 * scale).round() as u32) & !1).max(16);
     (even(width), even(height))
 }
 
+/// Says whether it is time for another frame at this rate.
+fn on_time(due: &mut Instant, fps: u32) -> bool {
+    let now = Instant::now();
+    // 2 ms of slack: without it, the jitter of a 60 Hz screen would lose frames.
+    if now + Duration::from_millis(2) < *due {
+        return false;
+    }
+    *due = (*due + Duration::from_secs(1) / fps).max(now);
+    true
+}
+
 #[derive(Default)]
 struct Shared {
-    /// Only the newest frame matters; one that was not encoded in time is replaced.
-    latest: Mutex<Option<Yuv>>,
+    quality: Mutex<Quality>,
+    /// Only the newest frame matters; one that was not encoded in time is replaced. The flag says it is time to
+    /// send it: a frame above the chosen rate waits here, and still goes out if the screen stops changing.
+    latest: Mutex<(Option<Yuv>, bool)>,
     ready: Condvar,
     need_key: AtomicBool,
     slow: AtomicBool,
@@ -88,8 +120,8 @@ struct Shared {
 pub struct Streamer(Arc<Shared>);
 
 impl Streamer {
-    pub fn start(out: mpsc::Sender<VideoFrame>, events: mpsc::UnboundedSender<Event>) -> Self {
-        let shared = Arc::new(Shared::default());
+    pub fn start(quality: Quality, out: mpsc::Sender<VideoFrame>, events: mpsc::UnboundedSender<Event>) -> Self {
+        let shared = Arc::new(Shared { quality: Mutex::new(quality), ..Default::default() });
         let for_thread = shared.clone();
         thread::spawn(move || {
             if let Err(error) = encode_loop(&for_thread, out) {
@@ -99,13 +131,18 @@ impl Streamer {
         Self(shared)
     }
 
+    pub fn set_quality(&self, quality: Quality) {
+        *self.0.quality.lock().unwrap() = quality;
+    }
+
     pub fn need_key(&self, slow: bool) {
         self.0.need_key.store(true, Relaxed);
         self.0.slow.fetch_or(slow, Relaxed);
     }
 
     pub fn input(&self) -> FrameInput {
-        FrameInput { shared: self.0.clone(), due: Instant::now(), resizer: fr::Resizer::new() }
+        let now = Instant::now();
+        FrameInput { shared: self.0.clone(), capture_due: now, send_due: now, resizer: fr::Resizer::new() }
     }
 }
 
@@ -115,32 +152,35 @@ impl Drop for Streamer {
     }
 }
 
-/// Lives on the capture thread: limits to 60 fps, scales down to 1080p and converts.
+/// Lives on the capture thread: limits the rate, scales down to the chosen size and converts.
 pub struct FrameInput {
     shared: Arc<Shared>,
-    due: Instant,
+    capture_due: Instant,
+    send_due: Instant,
     resizer: fr::Resizer,
 }
 
 impl FrameInput {
     pub fn push(&mut self, frame: RawFrame) {
-        let now = Instant::now();
-        // 2 ms of slack: without it, the jitter of a 60 Hz screen would lose frames.
-        if now + Duration::from_millis(2) < self.due {
+        if !on_time(&mut self.capture_due, MAX_FPS) {
             return;
         }
-        self.due = (self.due + Duration::from_secs(1) / FPS).max(now);
-        match self.convert(frame) {
+        let quality = *self.shared.quality.lock().unwrap();
+        match self.convert(frame, quality.height) {
             Ok(yuv) => {
-                *self.shared.latest.lock().unwrap() = Some(yuv);
-                self.shared.ready.notify_one();
+                let send = on_time(&mut self.send_due, quality.fps);
+                let mut latest = self.shared.latest.lock().unwrap();
+                *latest = (Some(yuv), latest.1 || send);
+                if send {
+                    self.shared.ready.notify_one();
+                }
             }
             Err(error) => eprintln!("frame skipped: {error:#}"),
         }
     }
 
-    fn convert(&mut self, frame: RawFrame) -> Result<Yuv> {
-        let (width, height) = fit(frame.width, frame.height);
+    fn convert(&mut self, frame: RawFrame, max_height: u32) -> Result<Yuv> {
+        let (width, height) = fit(frame.width, frame.height, max_height);
         let (mut pixels, mut stride) = (frame.data, frame.stride);
         let mut scaled = fr::images::Image::new(1, 1, fr::PixelType::U8x4);
         if (width, height) != (frame.width & !1, frame.height & !1) {
@@ -179,10 +219,10 @@ impl FrameInput {
 
 // shortcut: encodes on the CPU (~4.5 ms per 1080p frame on a current PC); use the graphics card
 // (VAAPI, NVENC, AMF) when it slows down someone's games.
-fn new_encoder() -> Result<Encoder> {
+fn new_encoder(quality: Quality) -> Result<Encoder> {
     let config = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(MAX_BITRATE))
-        .max_frame_rate(FrameRate::from_hz(FPS as f32))
+        .bitrate(BitRate::from_bps(quality.bitrate()))
+        .max_frame_rate(FrameRate::from_hz(quality.fps as f32))
         .rate_control_mode(RateControlMode::Bitrate)
         .usage_type(UsageType::CameraVideoRealTime)
         .complexity(Complexity::Low)
@@ -201,10 +241,11 @@ fn set_bitrate(encoder: &mut Encoder, bitrate: u32) {
 }
 
 fn encode_loop(shared: &Shared, out: mpsc::Sender<VideoFrame>) -> Result<()> {
-    let mut encoder = new_encoder()?;
+    let mut quality = *shared.quality.lock().unwrap();
+    let mut encoder = new_encoder(quality)?;
     let mut size = (0, 0);
     let mut current: Option<Yuv> = None;
-    let mut bitrate = MAX_BITRATE;
+    let mut bitrate = quality.bitrate();
     let mut bitrate_changed = Instant::now();
     let mut last_key = Instant::now();
     let mut waiting_key = true;
@@ -214,17 +255,23 @@ fn encode_loop(shared: &Shared, out: mpsc::Sender<VideoFrame>) -> Result<()> {
         // A still screen produces no frames: repeating the last one sharpens it and serves whoever just joined.
         let (mut latest, _) = shared
             .ready
-            .wait_timeout_while(shared.latest.lock().unwrap(), Duration::from_millis(100), |f| f.is_none())
+            .wait_timeout_while(shared.latest.lock().unwrap(), Duration::from_millis(100), |(_, send)| !*send)
             .unwrap();
-        if let Some(frame) = latest.take() {
+        latest.1 = false;
+        if let Some(frame) = latest.0.take() {
             current = Some(frame);
         }
         drop(latest);
         let Some(frame) = &current else { continue };
 
-        if size != frame.dimensions() {
+        let wanted = *shared.quality.lock().unwrap();
+        if size != frame.dimensions() || quality != wanted {
+            if quality != wanted {
+                quality = wanted;
+                bitrate = quality.bitrate();
+            }
             size = frame.dimensions();
-            encoder = new_encoder()?;
+            encoder = new_encoder(quality)?;
             encoder.encode(frame)?; // the encoder only accepts settings after its first frame
             set_bitrate(&mut encoder, bitrate);
             shared.need_key.store(true, Relaxed);
@@ -235,8 +282,8 @@ fn encode_loop(shared: &Shared, out: mpsc::Sender<VideoFrame>) -> Result<()> {
             bitrate = (bitrate * 7 / 10).max(MIN_BITRATE);
             set_bitrate(&mut encoder, bitrate);
             bitrate_changed = Instant::now();
-        } else if bitrate < MAX_BITRATE && since_change > Duration::from_secs(5) {
-            bitrate = (bitrate * 23 / 20).min(MAX_BITRATE);
+        } else if bitrate < quality.bitrate() && since_change > Duration::from_secs(5) {
+            bitrate = (bitrate * 23 / 20).min(quality.bitrate());
             set_bitrate(&mut encoder, bitrate);
             bitrate_changed = Instant::now();
         }
@@ -321,19 +368,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fits_in_1080p_keeping_proportion() {
-        assert_eq!(fit(1920, 1080), (1920, 1080));
-        assert_eq!(fit(2560, 1440), (1920, 1080));
-        assert_eq!(fit(3440, 1440), (1920, 804));
-        assert_eq!(fit(1080, 1920), (608, 1080));
-        assert_eq!(fit(801, 601), (800, 600));
+    fn fits_the_chosen_size_keeping_proportion() {
+        assert_eq!(fit(1920, 1080, 1080), (1920, 1080));
+        assert_eq!(fit(2560, 1440, 1080), (1920, 1080));
+        assert_eq!(fit(3440, 1440, 1080), (1920, 804));
+        assert_eq!(fit(1080, 1920, 1080), (608, 1080));
+        assert_eq!(fit(801, 601, 1080), (800, 600));
+        assert_eq!(fit(3840, 2160, 720), (1280, 720));
+        assert_eq!(fit(1920, 1080, 1440), (1920, 1080)); // never enlarged
+    }
+
+    /// At 15 fps, most frames of a 60 Hz screen are left out, but never the last one before it goes still.
+    #[test]
+    fn keeps_the_chosen_rate_and_the_last_frame() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let streamer = Streamer::start(Quality { height: 1080, fps: 15 }, tx, mpsc::unbounded_channel().0);
+        let mut input = streamer.input();
+        let mut push = |gray: u8| {
+            input.push(RawFrame { data: &[gray; 64 * 64 * 4], width: 64, height: 64, stride: 256, rgba: false });
+        };
+        for _ in 0..60 {
+            push(40);
+            thread::sleep(Duration::from_millis(17));
+        }
+        push(200);
+        thread::sleep(Duration::from_millis(250));
+        drop(streamer);
+        let (mut decoder, mut sent, mut gray) = (Decoder::new().unwrap(), 0, 0);
+        while let Some(frame) = rx.blocking_recv() {
+            if let Some(image) = decode(&mut decoder, &frame.data).unwrap() {
+                (sent, gray) = (sent + 1, image.as_bytes(0).unwrap()[0]);
+            }
+        }
+        assert!((12..=22).contains(&sent), "{sent} frames in about 1.3 s");
+        assert!(gray.abs_diff(200) < 12, "the last frame was lost: {gray}");
+    }
+
+    #[test]
+    fn quality_changes_while_sharing() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let streamer = Streamer::start(Quality::default(), tx, mpsc::unbounded_channel().0);
+        let mut input = streamer.input();
+        let data = vec![90; 2560 * 1440 * 4];
+        let mut decoder = Decoder::new().unwrap();
+        for (height, width) in [(1080, 1920), (720, 1280), (1440, 2560)] {
+            streamer.set_quality(Quality { height, fps: 30 });
+            thread::sleep(Duration::from_millis(40));
+            input.push(RawFrame { data: &data, width: 2560, height: 1440, stride: 2560 * 4, rgba: false });
+            let arrived = std::iter::from_fn(|| rx.blocking_recv())
+                .take(20)
+                .filter_map(|frame| decode(&mut decoder, &frame.data).unwrap())
+                .any(|image| (image.size(0).width.0, image.size(0).height.0) == (width, height as i32));
+            assert!(arrived, "{height}p never arrived");
+        }
     }
 
     /// A 1440p capture whose rows are wider than the picture: colors and size arrive right on the other side.
     #[test]
     fn picture_survives_the_trip() {
         let (tx, mut rx) = mpsc::channel(8);
-        let streamer = Streamer::start(tx, mpsc::unbounded_channel().0);
+        let streamer = Streamer::start(Quality::default(), tx, mpsc::unbounded_channel().0);
         let (width, height, stride) = (2560u32, 1440u32, 2560 * 4 + 64);
         let mut data = vec![0u8; (stride * height) as usize];
         for line in data.chunks_mut(stride as usize) {

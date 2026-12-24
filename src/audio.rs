@@ -30,17 +30,22 @@ pub struct AudioInput {
     encoder: Encoder,
     pending: Vec<f32>,
     sequence: u16,
+    on: Arc<AtomicBool>,
     out: mpsc::Sender<Bytes>,
 }
 
 impl AudioInput {
-    pub fn new(out: mpsc::Sender<Bytes>) -> Result<Self> {
+    /// `on` can change while sharing; nothing is sent while it is false.
+    pub fn new(on: Arc<AtomicBool>, out: mpsc::Sender<Bytes>) -> Result<Self> {
         let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio)?;
         encoder.set_bitrate(Bitrate::Bits(128_000))?;
-        Ok(Self { encoder, pending: Vec::new(), sequence: 0, out })
+        Ok(Self { encoder, pending: Vec::new(), sequence: 0, on, out })
     }
 
     pub fn push(&mut self, samples: &[f32]) {
+        if !self.on.load(Relaxed) {
+            return self.pending.clear();
+        }
         self.pending.extend_from_slice(samples);
         let (packets, rest) = self.pending.as_chunks::<PACKET>();
         for packet in packets {
@@ -189,7 +194,8 @@ mod tests {
     #[test]
     fn sound_survives_lost_and_late_packets() {
         let (tx, mut rx) = mpsc::channel(64);
-        let mut input = AudioInput::new(tx).unwrap();
+        let on = Arc::new(AtomicBool::new(true));
+        let mut input = AudioInput::new(on.clone(), tx).unwrap();
         let tone: Vec<f32> =
             (0..RATE).flat_map(|n| [(n as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.5; 2]).collect();
         for chunk in tone.chunks(1022) {
@@ -197,6 +203,9 @@ mod tests {
         }
         let mut packets: Vec<Bytes> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(packets.len(), 50);
+        on.store(false, Relaxed);
+        input.push(&tone);
+        assert!(rx.try_recv().is_err(), "sound went out while turned off");
         let late = packets.remove(20);
         packets.insert(25, late);
 

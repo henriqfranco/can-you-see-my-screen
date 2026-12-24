@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "can-you-see-my-screen"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",

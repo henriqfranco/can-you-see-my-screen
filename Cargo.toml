@@ -1,6 +1,6 @@
 [package]
 name = "can-you-see-my-screen"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Share your screen with friends, with sound but without the Discord voices"
 license = "MIT"

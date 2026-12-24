@@ -9,7 +9,7 @@ Share your screen with friends while you talk on Discord. No accounts: type a na
 friend's room with its code. Your computer's sound goes along, **except for Discord**, so nobody hears their own voice
 back.
 
-Works on Linux and Windows, up to 1080p at 60 fps.
+Works on Linux and Windows, up to 1440p at 60 fps.
 
 ## Download
 
@@ -26,7 +26,10 @@ you download.
 
 1. One person clicks **Create room** and sends the code, such as `K7QF-2MXP-9TRA`.
 2. Friends type the code and click **Join**.
-3. Anyone in the room clicks **Share screen** and picks a screen or window.
+3. Anyone in the room clicks **Share screen**, picks the resolution, the frames per second and whether the computer's
+   sound goes along, and then chooses a screen or window.
+
+While you share, the button above **Stop sharing** changes those options without choosing the screen again.
 
 `F11` enters full screen and `Esc` leaves it. The room lasts while the person who created it keeps the app open.
 
@@ -35,9 +38,10 @@ you download.
 - **Discord in the browser is not left out**, because the system sees that sound as the browser's. Use the Discord app.
 - On Linux, a program the app can't identify stays silent in the share, so Discord never leaks.
 - On Windows, Microsoft only guarantees separating sound by program from Windows 11 on.
-- Each person watching uses about 10 Mbps, and everything goes through whoever created the room: 4 friends watching
-  take about 40 Mbps of upload. Quality drops by itself when the connection can't keep up, so let the person with the
-  best internet create the room.
+- Each person watching uses about 10 Mbps at 1080p and 60 fps, from 2 Mbps at 720p and 15 fps to 16 Mbps at 1440p and
+  60 fps. Everything goes through whoever created the room: 4 friends watching at 10 Mbps take about 40 Mbps of upload.
+  Quality drops by itself when the connection can't keep up, so let the person with the best internet create the room.
+- A screen smaller than the chosen resolution is sent at its own size, never enlarged.
 - Computers connect directly to each other and everything is encrypted. When a network doesn't allow that, traffic goes
   through the free public relays run by [iroh](https://www.iroh.computer), which limit speed.
 - Anyone with the code can join, and whoever created the room and each friend can see each other's IP address. Only
