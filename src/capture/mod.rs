@@ -1,0 +1,113 @@
+//! Captures the screen and the computer's sound, without Discord's sound or this app's own.
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{Capture, start};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Capture, start};
+
+/// What can happen while sharing.
+pub enum Event {
+    /// The person stopped through the system or closed the shared window, or something failed.
+    Ended(anyhow::Result<()>),
+    /// The screen goes out, but some of the computer's sound could not be captured.
+    NoSound,
+}
+
+/// Programs whose sound is never shared: Discord, its alternative clients, and mixers that play
+/// back every program's sound together (Discord would come along).
+const BLOCKED: [&str; 11] = [
+    "discord",
+    "vesktop",
+    "vencord",
+    "webcord",
+    "legcord",
+    "armcord",
+    "equibop",
+    "dorion",
+    "webrtc voiceengine",
+    "easyeffects",
+    "voicemeeter",
+];
+
+pub fn is_blocked(program: &str) -> bool {
+    let program = program.to_lowercase();
+    BLOCKED.iter().any(|name| program.contains(name))
+}
+
+/// A Windows process: (pid, parent's pid, executable name).
+#[cfg(any(windows, test))]
+pub type Process = (u32, u32, String);
+
+/// Windows captures sound by process tree. Picks which trees to capture, given who has audio open:
+/// never a tree inside another one, and never one that contains Discord or this app.
+#[cfg(any(windows, test))]
+pub fn trees_to_capture(playing: &[u32], processes: &[Process], own: u32) -> Vec<u32> {
+    let ancestors = |pid: u32| {
+        // Windows reuses pids, so the chain of "parents" can go in circles.
+        let mut chain = Vec::new();
+        let mut current = pid;
+        while let Some((_, parent, _)) = processes.iter().find(|p| p.0 == current) {
+            if *parent == 0 || *parent == pid || chain.contains(parent) {
+                break;
+            }
+            chain.push(*parent);
+            current = *parent;
+        }
+        chain
+    };
+    let unwanted: Vec<u32> = processes.iter().filter(|p| p.0 == own || is_blocked(&p.2)).map(|p| p.0).collect();
+    let mut result: Vec<u32> = playing
+        .iter()
+        .copied()
+        .filter(|pid| processes.iter().any(|p| p.0 == *pid) && !unwanted.contains(pid))
+        .filter(|pid| !unwanted.iter().any(|other| ancestors(*other).contains(pid)))
+        .collect();
+    result.sort();
+    result.dedup();
+    let candidates = result.clone();
+    result.retain(|pid| !ancestors(*pid).iter().any(|a| candidates.contains(a)));
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_discord_under_any_name() {
+        for name in
+            ["Discord", "Discord.exe", "DiscordCanary", "com.discordapp.Discord", "vesktop.bin", "WEBRTC VoiceEngine"]
+        {
+            assert!(is_blocked(name), "{name}");
+        }
+        for name in ["zen", "firefox.exe", "Minecraft", "vlc", ""] {
+            assert!(!is_blocked(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_trees_never_include_discord_or_ourselves() {
+        let p = |pid, parent, name: &str| (pid, parent, name.to_string());
+        let processes = [
+            p(10, 1, "explorer.exe"),
+            p(20, 10, "Discord.exe"),
+            p(21, 20, "Discord.exe"),
+            p(30, 10, "can-you-see-my-screen.exe"),
+            p(40, 10, "chrome.exe"),
+            p(41, 40, "chrome.exe"),
+            p(50, 10, "steam.exe"),
+            p(51, 50, "game.exe"),
+            p(60, 61, "a.exe"), // reused pids: each is the "parent" of the other
+            p(61, 60, "b.exe"),
+        ];
+        let pick = |playing: &[u32]| trees_to_capture(playing, &processes, 30);
+        assert_eq!(pick(&[21, 30, 41, 51]), [41, 51]);
+        assert_eq!(pick(&[50, 51]), [50]); // the game already comes inside Steam's tree
+        assert_eq!(pick(&[10, 41]), [41]); // Explorer's tree would bring Discord along
+        assert_eq!(pick(&[60, 99, 0]), [60]);
+    }
+}

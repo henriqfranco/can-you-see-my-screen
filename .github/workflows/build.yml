@@ -1,0 +1,51 @@
+# Tests and builds for Linux and Windows. Pushing a tag such as v0.1.0 also publishes the release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Not the newest Ubuntu on purpose: the Linux program only runs on systems at least as new as this one.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake nasm pkg-config libpipewire-0.3-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev mingw-w64 zip
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Check
+        run: |
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+
+      - name: Build
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+
+      - name: Package
+        run: |
+          mkdir dist
+          python3 scripts/third_party_licenses.py > dist/THIRD_PARTY_LICENSES.txt
+          cp LICENSE target/release/can-you-see-my-screen target/x86_64-pc-windows-gnu/release/can-you-see-my-screen.exe dist/
+          cd dist
+          tar -czf can-you-see-my-screen-linux-x86_64.tar.gz can-you-see-my-screen LICENSE THIRD_PARTY_LICENSES.txt
+          zip -9 can-you-see-my-screen-windows-x86_64.zip can-you-see-my-screen.exe LICENSE THIRD_PARTY_LICENSES.txt
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

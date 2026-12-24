@@ -1,0 +1,10 @@
+# Only for building the Windows program on Linux; the Linux build is not affected.
+[env]
+# Shaders from gpui_renderer_d3d11 0.3.0, already compiled with Microsoft's fxc.exe, which only runs on Windows.
+# They must be compiled again when GPUI is updated.
+GPUI_SHADERS_DIR = { value = "windows-shaders", relative = true }
+# Embeds the C++ library, so the program needs no extra DLLs.
+CXXSTDLIB_x86_64_pc_windows_gnu = "static=stdc++"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-Lnative=/usr/lib/gcc/x86_64-w64-mingw32/13-win32"] # where mingw-w64 lives on Ubuntu 24.04 and 26.04
