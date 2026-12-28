@@ -42,28 +42,28 @@ use crate::{
     video::{FrameInput, RawFrame},
 };
 
-/// A capture in progress. Stops when dropped.
-pub struct Capture {
-    video_thread: u32,
-    stop_audio: Arc<AtomicBool>,
-}
+/// A screen capture in progress, by its thread. Stops when dropped.
+pub struct Capture(u32);
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.stop_audio.store(true, Relaxed);
         // SAFETY: only posts a message; if the thread is already gone, the call just fails.
-        unsafe { PostThreadMessageW(self.video_thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.ok();
+        unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) }.ok();
+    }
+}
+
+/// A sound capture in progress. Stops when dropped.
+pub struct Sound(Arc<AtomicBool>);
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
     }
 }
 
 /// Opens Windows' screen picker. Returns `None` if the person cancels.
-pub async fn start(
-    video: FrameInput,
-    audio: AudioInput,
-    events: mpsc::UnboundedSender<Event>,
-) -> Result<Option<Capture>> {
+pub async fn start(video: FrameInput, events: mpsc::UnboundedSender<Event>) -> Result<Option<Capture>> {
     let (picked, choice) = oneshot::channel();
-    let audio_events = events.clone();
     thread::spawn(move || {
         let item = match GraphicsCapturePicker::pick_item() {
             Ok(Some(item)) => item,
@@ -84,16 +84,20 @@ pub async fn start(
         );
         events.send(Event::Ended(Screen::start(settings).map_err(|error| anyhow!("{error}")))).ok();
     });
-    let Some(video_thread) = choice.await?? else { return Ok(None) };
-    let stop_audio = Arc::new(AtomicBool::new(false));
-    let stop = stop_audio.clone();
+    Ok(choice.await??.map(Capture))
+}
+
+/// A screen without sound is still worth sharing, so a failure here doesn't end the share.
+pub fn start_sound(audio: AudioInput, events: mpsc::UnboundedSender<Event>) -> Sound {
+    let sound = Sound(Default::default());
+    let stop = sound.0.clone();
     thread::spawn(move || {
-        if let Err(error) = capture_audio(audio, &stop, &audio_events) {
+        if let Err(error) = capture_audio(audio, &stop, &events) {
             eprintln!("sound capture: {error:#}");
-            audio_events.send(Event::NoSound).ok();
+            events.send(Event::NoSound).ok();
         }
     });
-    Ok(Some(Capture { video_thread, stop_audio }))
+    sound
 }
 
 struct Screen(FrameInput);

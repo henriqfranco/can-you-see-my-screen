@@ -4,13 +4,16 @@
 mod audio;
 mod awake;
 mod capture;
+mod on_top;
 mod room;
 mod ui;
 mod video;
 
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, black, px, rgb, rgba, size, white};
+use gpui::{
+    App, AppContext as _, Bounds, WindowBounds, WindowDecorations, WindowOptions, black, px, rgb, rgba, size, white,
+};
 use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 
 /// The app has no terminal on Windows: without this box, failing to open would look like nothing happened.
@@ -32,7 +35,16 @@ fn main() {
             alert(&format!("The app ran into an error and will close.\n\n{panic}"));
         }
     }));
-    gpui_platform::application().with_assets(gpui_kit_assets::AllAssets).run(|cx: &mut App| {
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
+    // Wayland doesn't let a window stay on top of the others, which Picture in Picture needs; its X11 support does.
+    #[cfg(target_os = "linux")]
+    let app = if x11rb::connect(None).is_ok() {
+        let x11 = gpui::GraphicalEnvironment { wayland_display: None, ..gpui::GraphicalEnvironment::detect() };
+        app.with_windowing(gpui::WindowingRequest::Windowed(x11))
+    } else {
+        app
+    };
+    app.run(|cx: &mut App| {
         gpui_component::init(cx);
         ui::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
@@ -62,17 +74,12 @@ fn main() {
             theme.ring = rgb(0xa78bfa).into();
             theme.slider_bar = light_purple;
         });
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1120.), px(720.)), cx))),
             window_min_size: Some(size(px(720.), px(520.))),
             app_id: Some("can-you-see-my-screen".into()),
+            window_decorations: Some(WindowDecorations::Client),
             // Only X11 uses this one: Windows takes the icon from the program and Wayland from the applications menu.
             icon: image::load_from_memory(include_bytes!("../assets/icon.png"))
                 .ok()
@@ -81,6 +88,13 @@ fn main() {
         };
         let window = cx.open_window(options, |window, cx| {
             window.set_window_title("Can you see my screen?");
+            let main_window = window.window_handle().window_id();
+            cx.on_window_closed(move |cx, closed| {
+                if closed == main_window {
+                    cx.quit();
+                }
+            })
+            .detach();
             let main = cx.new(|cx| ui::Main::new(window, cx));
             // Strong reference: the window dies before this callback, and the room has to outlive it to say goodbye.
             let closing = main.clone();

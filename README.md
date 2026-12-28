@@ -29,7 +29,12 @@ you download.
 3. Anyone in the room clicks **Share screen**, picks the resolution, the frames per second and whether the computer's
    sound goes along, and then chooses a screen or window.
 
-While you share, the button above **Stop sharing** changes those options without choosing the screen again.
+While you share, **Change screen** switches to another screen or window without stopping: your friends keep seeing the
+current one until you choose. The button above it changes the resolution, frames per second and sound.
+
+While you watch, the **Picture in Picture** button, next to the full screen one, moves the picture to a small window
+that stays above everything else. Drag it anywhere and resize it by its edges; close it to bring the picture back. On a
+Linux desktop without XWayland, the window only stays on top if you choose that in its menu (`Alt` + `Space` on GNOME).
 
 `F11` enters full screen and `Esc` leaves it. The room lasts while the person who created it keeps the app open.
 

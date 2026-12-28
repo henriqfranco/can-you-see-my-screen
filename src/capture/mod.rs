@@ -3,11 +3,11 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Capture, start};
+pub use linux::{Capture, Sound, start, start_sound};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Capture, start};
+pub use windows::{Capture, Sound, start, start_sound};
 
 /// What can happen while sharing.
 pub enum Event {
@@ -17,9 +17,11 @@ pub enum Event {
     NoSound,
 }
 
-/// Programs whose sound is never shared: Discord, its alternative clients, and mixers that play
-/// back every program's sound together (Discord would come along).
-const BLOCKED: [&str; 11] = [
+/// Programs whose sound is never shared: Discord, its alternative clients, mixers that play back every
+/// program's sound together (Discord would come along), and this app, because a second copy watching on the
+/// same computer would send the sound back forever.
+const BLOCKED: [&str; 12] = [
+    env!("CARGO_PKG_NAME"),
     "discord",
     "vesktop",
     "vencord",
@@ -78,10 +80,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_discord_under_any_name() {
-        for name in
-            ["Discord", "Discord.exe", "DiscordCanary", "com.discordapp.Discord", "vesktop.bin", "WEBRTC VoiceEngine"]
-        {
+    fn blocks_discord_and_this_app_under_any_name() {
+        for name in [
+            "Discord",
+            "Discord.exe",
+            "DiscordCanary",
+            "com.discordapp.Discord",
+            "vesktop.bin",
+            "WEBRTC VoiceEngine",
+            "PipeWire ALSA [can-you-see-my-screen]",
+        ] {
             assert!(is_blocked(name), "{name}");
         }
         for name in ["zen", "firefox.exe", "Minecraft", "vlc", ""] {
@@ -96,7 +104,8 @@ mod tests {
             p(10, 1, "explorer.exe"),
             p(20, 10, "Discord.exe"),
             p(21, 20, "Discord.exe"),
-            p(30, 10, "can-you-see-my-screen.exe"),
+            p(30, 10, "renamed.exe"),               // ourselves
+            p(31, 10, "can-you-see-my-screen.exe"), // a second copy
             p(40, 10, "chrome.exe"),
             p(41, 40, "chrome.exe"),
             p(50, 10, "steam.exe"),
@@ -105,7 +114,7 @@ mod tests {
             p(61, 60, "b.exe"),
         ];
         let pick = |playing: &[u32]| trees_to_capture(playing, &processes, 30);
-        assert_eq!(pick(&[21, 30, 41, 51]), [41, 51]);
+        assert_eq!(pick(&[21, 30, 31, 41, 51]), [41, 51]);
         assert_eq!(pick(&[50, 51]), [50]); // the game already comes inside Steam's tree
         assert_eq!(pick(&[10, 41]), [41]); // Explorer's tree would bring Discord along
         assert_eq!(pick(&[60, 99, 0]), [60]);

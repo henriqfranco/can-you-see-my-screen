@@ -104,12 +104,20 @@ fn on_time(due: &mut Instant, fps: u32) -> bool {
     true
 }
 
+/// Only the newest frame matters; one that was not encoded in time is replaced.
+#[derive(Default)]
+struct Latest {
+    frame: Option<Yuv>,
+    /// Time to send it: a frame above the chosen rate waits here, and still goes out if the screen stops changing.
+    send: bool,
+    /// When the input it came from was created.
+    source: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Shared {
     quality: Mutex<Quality>,
-    /// Only the newest frame matters; one that was not encoded in time is replaced. The flag says it is time to
-    /// send it: a frame above the chosen rate waits here, and still goes out if the screen stops changing.
-    latest: Mutex<(Option<Yuv>, bool)>,
+    latest: Mutex<Latest>,
     ready: Condvar,
     need_key: AtomicBool,
     slow: AtomicBool,
@@ -140,9 +148,16 @@ impl Streamer {
         self.0.slow.fetch_or(slow, Relaxed);
     }
 
+    /// Each input replaces the previous one, which goes on working until the new one's first frame.
     pub fn input(&self) -> FrameInput {
         let now = Instant::now();
-        FrameInput { shared: self.0.clone(), capture_due: now, send_due: now, resizer: fr::Resizer::new() }
+        FrameInput {
+            shared: self.0.clone(),
+            created: now,
+            capture_due: now,
+            send_due: now,
+            resizer: fr::Resizer::new(),
+        }
     }
 }
 
@@ -155,6 +170,7 @@ impl Drop for Streamer {
 /// Lives on the capture thread: limits the rate, scales down to the chosen size and converts.
 pub struct FrameInput {
     shared: Arc<Shared>,
+    created: Instant,
     capture_due: Instant,
     send_due: Instant,
     resizer: fr::Resizer,
@@ -170,7 +186,10 @@ impl FrameInput {
             Ok(yuv) => {
                 let send = on_time(&mut self.send_due, quality.fps);
                 let mut latest = self.shared.latest.lock().unwrap();
-                *latest = (Some(yuv), latest.1 || send);
+                if latest.source > Some(self.created) {
+                    return;
+                }
+                *latest = Latest { frame: Some(yuv), send: latest.send || send, source: Some(self.created) };
                 if send {
                     self.shared.ready.notify_one();
                 }
@@ -255,10 +274,10 @@ fn encode_loop(shared: &Shared, out: mpsc::Sender<VideoFrame>) -> Result<()> {
         // A still screen produces no frames: repeating the last one sharpens it and serves whoever just joined.
         let (mut latest, _) = shared
             .ready
-            .wait_timeout_while(shared.latest.lock().unwrap(), Duration::from_millis(100), |(_, send)| !*send)
+            .wait_timeout_while(shared.latest.lock().unwrap(), Duration::from_millis(100), |latest| !latest.send)
             .unwrap();
-        latest.1 = false;
-        if let Some(frame) = latest.0.take() {
+        latest.send = false;
+        if let Some(frame) = latest.frame.take() {
             current = Some(frame);
         }
         drop(latest);
@@ -402,6 +421,30 @@ mod tests {
         }
         assert!((12..=22).contains(&sent), "{sent} frames in about 1.3 s");
         assert!(gray.abs_diff(200) < 12, "the last frame was lost: {gray}");
+    }
+
+    /// Changing screens: the old one stays until the new one's first frame, and never comes back after it.
+    #[test]
+    fn a_new_screen_replaces_the_old_one() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let streamer = Streamer::start(Quality::default(), tx, mpsc::unbounded_channel().0);
+        let (mut old, mut new) = (streamer.input(), streamer.input());
+        let mut decoder = Decoder::new().unwrap();
+        let mut shown_after = |input: &mut FrameInput, gray: u8| {
+            thread::sleep(Duration::from_millis(20));
+            input.push(RawFrame { data: &[gray; 64 * 64 * 4], width: 64, height: 64, stride: 256, rgba: false });
+            thread::sleep(Duration::from_millis(250));
+            let mut shown = 0;
+            while let Ok(frame) = rx.try_recv() {
+                if let Some(image) = decode(&mut decoder, &frame.data).unwrap() {
+                    shown = image.as_bytes(0).unwrap()[0];
+                }
+            }
+            shown
+        };
+        assert!(shown_after(&mut old, 40).abs_diff(40) < 12);
+        assert!(shown_after(&mut new, 200).abs_diff(200) < 12);
+        assert!(shown_after(&mut old, 40).abs_diff(200) < 12, "the old screen came back");
     }
 
     #[test]

@@ -7,10 +7,11 @@ use std::sync::{
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Subscription, Task, Window, actions, black, div, img, prelude::FluentBuilder as _,
-    px, white,
+    Anchor, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, actions, black, div, img, point,
+    prelude::FluentBuilder as _, px, size, white,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _,
@@ -22,7 +23,7 @@ use gpui_component::{
     notification::Notification,
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
-    v_flex,
+    v_flex, window_border,
 };
 use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
@@ -30,7 +31,8 @@ use tokio::sync::mpsc;
 use crate::{
     audio::{self, AudioInput, Volume},
     awake::Awake,
-    capture::{self, Capture, Event},
+    capture::{self, Capture, Event, Sound},
+    on_top::{MARGIN, keep_on_top},
     room::{self, Down, Id, Incoming, Peer, RT, Room, Up},
     video::{self, Quality, Streamer},
 };
@@ -49,6 +51,7 @@ pub struct Main {
     connecting: Option<Connecting>,
     error: Option<SharedString>,
     session: Option<Session>,
+    pip: Option<WindowHandle<Pip>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -66,21 +69,25 @@ struct Session {
     watching: Option<Id>,
     image: Option<Arc<RenderImage>>,
     awake: Option<Awake>,
-    sharing: Sharing,
+    share: Option<Share>,
+    /// The system's screen picker is open. Dropping the task, by leaving the room for example, ignores a late choice.
+    picker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
 }
 
-enum Sharing {
-    No,
-    /// The system's screen picker is open. Leaving the room drops the task, so a late choice is ignored.
-    Choosing {
-        _picker: Task<()>,
-    },
-    Live {
-        streamer: Streamer,
-        _capture: Capture,
-        _events: Task<()>,
-    },
+impl Session {
+    fn watched(&self) -> Option<&Peer> {
+        self.peers.iter().find(|p| Some(p.id) == self.watching)
+    }
+}
+
+/// Your screen going out to the room.
+struct Share {
+    streamer: Streamer,
+    _sound: Sound,
+    _events: Task<()>,
+    /// The capture and its own events, replaced together: the end of the previous screen must not end the share.
+    _screen: (Capture, Task<()>),
 }
 
 impl Main {
@@ -116,6 +123,7 @@ impl Main {
             connecting: None,
             error: None,
             session: None,
+            pip: None,
             _subscriptions,
         }
     }
@@ -216,7 +224,8 @@ impl Main {
             watching: None,
             image: None,
             awake: None,
-            sharing: Sharing::No,
+            share: None,
+            picker: None,
             _tasks,
         });
         self.focus.focus(window, cx);
@@ -244,8 +253,8 @@ impl Main {
         let Some(session) = &mut self.session else { return };
         match message {
             Down::NeedKey { slow } => {
-                if let Sharing::Live { streamer, .. } = &session.sharing {
-                    streamer.need_key(slow);
+                if let Some(share) = &session.share {
+                    share.streamer.need_key(slow);
                 }
             }
             Down::Room { you, peers } => {
@@ -287,47 +296,39 @@ impl Main {
         cx.notify();
     }
 
-    fn start_sharing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = &mut self.session else { return };
-        let out = session.room.out.clone();
-        let (events, mut happened) = mpsc::unbounded_channel();
-        let streamer = Streamer::start(self.quality, out.video, events.clone());
-        let audio = match AudioInput::new(self.share_sound.clone(), out.audio) {
-            Ok(audio) => audio,
-            Err(error) => return window.push_notification(Notification::error(error.to_string()), cx),
+    /// Opens the system's screen picker. While sharing, the current screen stays on until another one is chosen.
+    fn choose_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut().filter(|s| s.picker.is_none()) else { return };
+        let out = &session.room.out;
+        let (input, first) = if let Some(share) = &session.share {
+            (share.streamer.input(), None)
+        } else {
+            let audio = match AudioInput::new(self.share_sound.clone(), out.audio.clone()) {
+                Ok(audio) => audio,
+                Err(error) => return window.push_notification(Notification::error(error.to_string()), cx),
+            };
+            let (events, happened) = mpsc::unbounded_channel();
+            let streamer = Streamer::start(self.quality, out.video.clone(), events.clone());
+            (streamer.input(), Some((streamer, audio, events, happened)))
         };
-        let capture = RT.spawn(capture::start(streamer.input(), audio, events));
-        let _picker = cx.spawn_in(window, async move |this, cx| {
+        let (events, happened) = mpsc::unbounded_channel();
+        let capture = RT.spawn(capture::start(input, events));
+        session.picker = Some(cx.spawn_in(window, async move |this, cx| {
             let result = capture.await.unwrap_or_else(|error| Err(error.into()));
             this.update_in(cx, |this, window, cx| {
                 let Some(session) = &mut this.session else { return };
-                session.sharing = Sharing::No;
+                session.picker = None;
                 match result {
                     Ok(Some(capture)) => {
-                        let _events = cx.spawn_in(window, async move |this, cx| {
-                            let mut warned = false;
-                            while let Some(event) = happened.recv().await {
-                                this.update_in(cx, |this, window, cx| match event {
-                                    Event::Ended(result) => {
-                                        this.stop_sharing(cx);
-                                        if let Err(error) = result {
-                                            let text = format!("Sharing stopped: {error:#}");
-                                            window.push_notification(Notification::error(text), cx);
-                                        }
-                                    }
-                                    Event::NoSound if !warned => {
-                                        warned = true;
-                                        let text =
-                                            "Your screen is being shared, but some of your computer's sound isn't.";
-                                        window.push_notification(Notification::warning(text), cx);
-                                    }
-                                    Event::NoSound => {}
-                                })
-                                .ok();
-                            }
-                        });
-                        session.sharing = Sharing::Live { streamer, _capture: capture, _events };
-                        session.room.out.control.send(Up::Sharing(true)).ok();
+                        let _screen = (capture, Self::listen(happened, window, cx));
+                        if let Some((streamer, audio, events, happened)) = first {
+                            let _sound = capture::start_sound(audio, events);
+                            let _events = Self::listen(happened, window, cx);
+                            session.share = Some(Share { streamer, _sound, _events, _screen });
+                            session.room.out.control.send(Up::Sharing(true)).ok();
+                        } else if let Some(share) = &mut session.share {
+                            share._screen = _screen;
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -338,14 +339,38 @@ impl Main {
                 cx.notify();
             })
             .ok();
-        });
-        session.sharing = Sharing::Choosing { _picker };
+        }));
         cx.notify();
+    }
+
+    fn listen(mut happened: mpsc::UnboundedReceiver<Event>, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut warned = false;
+            while let Some(event) = happened.recv().await {
+                this.update_in(cx, |this, window, cx| match event {
+                    Event::Ended(result) => {
+                        this.stop_sharing(cx);
+                        if let Err(error) = result {
+                            let text = format!("Sharing stopped: {error:#}");
+                            window.push_notification(Notification::error(text), cx);
+                        }
+                    }
+                    Event::NoSound if !warned => {
+                        warned = true;
+                        let text = "Your screen is being shared, but some of your computer's sound isn't.";
+                        window.push_notification(Notification::warning(text), cx);
+                    }
+                    Event::NoSound => {}
+                })
+                .ok();
+            }
+        })
     }
 
     fn stop_sharing(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.session {
-            session.sharing = Sharing::No;
+            session.share = None;
+            session.picker = None;
             session.room.out.control.send(Up::Sharing(false)).ok();
         }
         cx.notify();
@@ -353,8 +378,8 @@ impl Main {
 
     fn set_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
         self.quality = quality;
-        if let Some(Session { sharing: Sharing::Live { streamer, .. }, .. }) = &self.session {
-            streamer.set_quality(quality);
+        if let Some(share) = self.session.as_ref().and_then(|s| s.share.as_ref()) {
+            share.streamer.set_quality(quality);
         }
         cx.notify();
     }
@@ -364,7 +389,7 @@ impl Main {
         let main = cx.entity();
         window.open_dialog(cx, move |dialog, window, cx| {
             let this = main.read(cx);
-            let live = this.session.as_ref().is_some_and(|s| matches!(s.sharing, Sharing::Live { .. }));
+            let live = this.session.as_ref().is_some_and(|s| s.share.is_some());
             let Quality { height, fps } = this.quality;
             let muted = cx.theme().muted_foreground;
             let note = |text: SharedString| div().text_xs().text_color(muted).child(text);
@@ -434,7 +459,7 @@ impl Main {
                                 .label("Choose screen or window")
                                 .on_click(window.listener_for(&main, |this, _, window, cx| {
                                     window.close_dialog(cx);
-                                    this.start_sharing(window, cx);
+                                    this.choose_screen(window, cx);
                                 })),
                         )
                 })
@@ -442,7 +467,7 @@ impl Main {
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_image = self.session.as_ref().is_some_and(|s| s.image.is_some());
+        let has_image = self.pip.is_none() && self.session.as_ref().is_some_and(|s| s.image.is_some());
         if window.is_fullscreen() || has_image {
             if !window.is_fullscreen() {
                 window.push_notification(Notification::info("Press Esc to exit full screen."), cx);
@@ -450,6 +475,48 @@ impl Main {
             window.toggle_fullscreen();
             cx.notify();
         }
+    }
+
+    /// Moves the friend's screen to a small window that stays on top of the others, or back.
+    fn toggle_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pip) = self.pip {
+            pip.update(cx, |_, window, _| window.remove_window()).ok();
+            return;
+        }
+        let Some(image) = self.session.as_ref().and_then(|s| s.image.as_ref()) else { return };
+        let picture = image.size(0).map(|side| i32::from(side) as f32);
+        let scale = (480. / picture.width).min(360. / picture.height);
+        let corner = window.display(cx).map_or(window.bounds(), |display| display.visible_bounds()).bottom_right();
+        let margin = point(px(MARGIN), px(MARGIN));
+        let small = picture.map(|side| px(side * scale));
+        let bounds = Bounds::from_anchor_and_size(Anchor::BottomRight, corner - margin, small);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(240.), px(135.))),
+            focus: false,
+            // It is hardly ever the active window, and GPUI would show it at only 30 FPS.
+            inactive_frame_interval: None,
+            app_id: Some("can-you-see-my-screen".into()),
+            window_decorations: Some(WindowDecorations::Client),
+            ..TitleBar::window_options()
+        };
+        let main = cx.entity();
+        let pip = cx.open_window(options, |window, cx| cx.new(|cx| Pip::new(main, window, cx)));
+        cx.spawn_in(window, async move |this, cx| {
+            let pip = pip.await;
+            this.update_in(cx, |this, window, cx| {
+                match pip {
+                    Ok(pip) => this.pip = Some(pip),
+                    Err(error) => {
+                        let text = format!("Couldn't open Picture in Picture: {error:#}");
+                        window.push_notification(Notification::error(text), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------ drawing
@@ -549,7 +616,7 @@ impl Main {
             .child(
                 v_flex()
                     .gap_2()
-                    .when(matches!(session.sharing, Sharing::Live { .. }), |view| {
+                    .when(session.share.is_some(), |view| {
                         let Quality { height, fps } = self.quality;
                         let sound = if self.share_sound.load(Relaxed) { "" } else { ", no sound" };
                         view.child(
@@ -561,25 +628,36 @@ impl Main {
                                 .tooltip("Change how you share")
                                 .on_click(cx.listener(|this, _, window, cx| this.open_share_options(window, cx))),
                         )
+                        .child(
+                            Button::new("change")
+                                .outline()
+                                .w_full()
+                                .icon(Icon::from(IconName::ArrowLeftRight))
+                                .label("Change screen")
+                                .tooltip("Share another screen or window without stopping")
+                                .loading(session.picker.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| this.choose_screen(window, cx))),
+                        )
                     })
-                    .child(match session.sharing {
-                        Sharing::Live { .. } => Button::new("stop")
+                    .child(if session.share.is_some() {
+                        Button::new("stop")
                             .danger()
                             .w_full()
                             .icon(Icon::from(IconName::ScreenShareOff))
                             .label("Stop sharing")
-                            .on_click(cx.listener(|this, _, _, cx| this.stop_sharing(cx))),
-                        _ => Button::new("share")
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_sharing(cx)))
+                    } else {
+                        Button::new("share")
                             .primary()
                             .w_full()
                             .icon(Icon::from(IconName::ScreenShare))
                             .label("Share screen")
-                            .loading(matches!(session.sharing, Sharing::Choosing { .. }))
+                            .loading(session.picker.is_some())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.session.as_ref().is_some_and(|s| matches!(s.sharing, Sharing::No)) {
+                                if this.session.as_ref().is_some_and(|s| s.picker.is_none()) {
                                     this.open_share_options(window, cx)
                                 }
-                            })),
+                            }))
                     })
                     .child(
                         Button::new("leave")
@@ -627,16 +705,13 @@ impl Main {
     }
 
     fn render_stage(&self, session: &Session, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let watching = session.watching.and_then(|id| session.peers.iter().find(|p| p.id == id));
-        let Some(peer) = watching else {
+        let Some(peer) = session.watched() else {
             let alone = session.peers.len() < 2;
-            let (title, text) = match session.sharing {
-                Sharing::Live { .. } if alone => {
+            let (title, text) = match session.share {
+                Some(_) if alone => {
                     ("Your screen is live", "Nobody has joined yet. Send the room code to your friends.")
                 }
-                Sharing::Live { .. } => {
-                    ("Your screen is live", "Your friends can see it. Discord's sound is left out.")
-                }
+                Some(_) => ("Your screen is live", "Your friends can see it. Discord's sound is left out."),
                 _ if alone => ("Waiting for your friends", "Send them the room code so they can join."),
                 _ => ("Nobody is sharing", "When someone starts, their screen shows up here."),
             };
@@ -651,6 +726,7 @@ impl Main {
         };
         let screen = div()
             .id("screen")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -661,13 +737,16 @@ impl Main {
                 }
             }))
             .map(|screen| match &session.image {
-                Some(image) => screen.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain)),
-                None => screen
+                // Out of the layout, or a picture taller than the space would push past it instead of shrinking.
+                Some(image) if self.pip.is_none() => {
+                    screen.child(img(image.clone()).absolute().size_full().object_fit(ObjectFit::Contain))
+                }
+                image => screen
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_color(white().opacity(0.6))
-                    .child("Loading the screen…"),
+                    .child(if image.is_some() { "Playing in Picture in Picture" } else { "Loading the screen…" }),
             });
         v_flex().size_full().child(screen).when(!fullscreen, |stage| {
             stage.child(
@@ -681,6 +760,24 @@ impl Main {
                     .child(div().flex_1().min_w_0().truncate().text_sm().child(format!("{}'s screen", peer.name)))
                     .child(Icon::from(IconName::Volume2).small().text_color(cx.theme().muted_foreground))
                     .child(div().w(px(120.)).child(Slider::new(&self.volume_slider).accessibility_label("Volume")))
+                    .child(
+                        Button::new("pip")
+                            .ghost()
+                            .icon(Icon::from(IconName::PictureInPicture2))
+                            .tooltip(if self.pip.is_some() {
+                                "Bring back to this window"
+                            } else {
+                                "Picture in Picture"
+                            })
+                            .accessibility_label("Picture in Picture")
+                            .aria_selected(self.pip.is_some())
+                            .on_click(cx.listener(|this, click: &ClickEvent, window, cx| {
+                                // The second click of a double click would close it, or open another.
+                                if click.click_count() == 1 {
+                                    this.toggle_pip(window, cx);
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("fullscreen")
                             .ghost()
@@ -722,6 +819,67 @@ impl Render for Main {
                         .child(div().flex_1().min_w_0().h_full().child(self.render_stage(session, fullscreen, cx))),
                 ),
             })
+    }
+}
+
+/// Picture in Picture: the friend's screen in a small window of its own, which closes when there is nothing to watch.
+struct Pip {
+    main: Entity<Main>,
+}
+
+impl Pip {
+    fn new(main: Entity<Main>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_window_title("Picture in Picture");
+        if let Err(error) = keep_on_top(window) {
+            eprintln!("Couldn't keep Picture in Picture on top: {error:#}");
+        }
+        cx.observe_in(&main, window, |_, main, window, cx| {
+            if main.read(cx).session.as_ref().is_some_and(|s| s.watching.is_some()) {
+                cx.notify();
+            } else {
+                window.remove_window();
+            }
+        })
+        .detach();
+        cx.on_release(|this, cx| {
+            this.main.update(cx, |main, cx| {
+                main.pip = None;
+                cx.notify();
+            })
+        })
+        .detach();
+        Self { main }
+    }
+}
+
+impl Render for Pip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.main.read(cx).session.as_ref();
+        let image = session.and_then(|s| s.image.clone());
+        let title = session.and_then(|s| s.watched()).map(|peer| format!("{}'s screen", peer.name));
+        window_border().shadow_size(px(0.)).child(
+            div()
+                .relative()
+                .size_full()
+                .bg(black())
+                .font_family(cx.theme().font_family.clone())
+                .text_sm()
+                .children(image.map(|image| img(image).absolute().size_full().object_fit(ObjectFit::Contain)))
+                .child(
+                    v_flex()
+                        .absolute()
+                        .size_full()
+                        .when(window.is_window_hovered(), |view| view.child(TitleBar::new().children(title)))
+                        // The whole picture moves the window: Windows uses the control area, Linux the event.
+                        .child(div().flex_1().window_control_area(WindowControlArea::Drag).on_mouse_move(
+                            |event, window, _| {
+                                if event.dragging() {
+                                    window.start_window_move();
+                                }
+                            },
+                        )),
+                ),
+        )
     }
 }
 

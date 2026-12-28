@@ -1,6 +1,6 @@
 [package]
 name = "can-you-see-my-screen"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Share your screen with friends, with sound but without the Discord voices"
 license = "MIT"
@@ -21,6 +21,7 @@ openh264 = "0.9"
 openh264-sys2 = "0.9"
 opus = "0.4"
 postcard = { version = "1", features = ["use-std"] }
+raw-window-handle = { version = "0.6", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 yuv = "0.8"
@@ -29,6 +30,7 @@ yuv = "0.8"
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "inhibit", "screencast"] }
 futures-util = { version = "0.3", default-features = false }
 pipewire = "0.10"
+x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"

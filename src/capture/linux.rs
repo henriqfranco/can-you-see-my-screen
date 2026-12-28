@@ -50,26 +50,26 @@ use crate::{
     video::{FrameInput, RawFrame},
 };
 
-/// A capture in progress. Stops when dropped.
+/// A screen capture in progress. Stops when dropped.
 pub struct Capture {
-    stop: Vec<pw::channel::Sender<()>>,
+    _video: Stop,
     _session: oneshot::Sender<()>,
 }
 
-impl Drop for Capture {
+/// A sound capture in progress. Stops when dropped.
+pub type Sound = Stop;
+
+/// Ends a PipeWire loop when dropped.
+pub struct Stop(pw::channel::Sender<()>);
+
+impl Drop for Stop {
     fn drop(&mut self) {
-        for stop in &self.stop {
-            stop.send(()).ok();
-        }
+        self.0.send(()).ok();
     }
 }
 
 /// Opens the system's screen picker. Returns `None` if the person cancels.
-pub async fn start(
-    video: FrameInput,
-    audio: AudioInput,
-    events: mpsc::UnboundedSender<Event>,
-) -> Result<Option<Capture>> {
+pub async fn start(video: FrameInput, events: mpsc::UnboundedSender<Event>) -> Result<Option<Capture>> {
     let portal = Screencast::new().await.context("this system doesn't offer screen sharing")?;
     let session = portal.create_session(Default::default()).await?;
     let options = SelectSourcesOptions::default()
@@ -102,30 +102,32 @@ pub async fn start(
         }
     });
 
-    let (video_events, audio_events) = (events.clone(), events);
-    let stop_video = run_loop(
+    let _video = run_loop(
         move |main_loop| capture_video(main_loop, fd, node, video),
         move |result| {
-            video_events.send(Event::Ended(result)).ok();
+            events.send(Event::Ended(result)).ok();
         },
     );
-    // A screen without sound is still worth sharing, so a failure here doesn't end the share.
-    let stop_audio = run_loop(
+    Ok(Some(Capture { _video, _session: keep_open }))
+}
+
+/// A screen without sound is still worth sharing, so a failure here doesn't end the share.
+pub fn start_sound(audio: AudioInput, events: mpsc::UnboundedSender<Event>) -> Sound {
+    run_loop(
         move |main_loop| capture_audio(main_loop, audio),
         move |result| {
             if let Err(error) = result {
                 eprintln!("sound capture: {error:#}");
-                audio_events.send(Event::NoSound).ok();
+                events.send(Event::NoSound).ok();
             }
         },
-    );
-    Ok(Some(Capture { stop: vec![stop_video, stop_audio], _session: keep_open }))
+    )
 }
 
 fn run_loop(
     body: impl FnOnce(&MainLoopRc) -> Result<()> + Send + 'static,
     done: impl FnOnce(Result<()>) + Send + 'static,
-) -> pw::channel::Sender<()> {
+) -> Stop {
     let (tx, rx) = pw::channel::channel();
     thread::spawn(move || {
         pw::init();
@@ -135,7 +137,7 @@ fn run_loop(
             body(&main_loop)
         }));
     });
-    tx
+    Stop(tx)
 }
 
 fn pod(object: Object) -> Vec<u8> {
@@ -526,8 +528,9 @@ mod tests {
         for (id, client) in [
             (1, identity(None, Some(own + 1), "zen")),
             (2, identity(None, Some(own + 2), "Discord")),
-            (3, identity(None, Some(own), "can-you-see-my-screen")),
+            (3, identity(None, Some(own), "renamed")),
             (4, identity(None, None, "")),
+            (7, identity(None, Some(own + 3), "can-you-see-my-screen")), // a second copy
         ] {
             mixer.clients.insert(id, client);
             mixer.players.insert(id * 10, identity(Some(id), None, "stream"));

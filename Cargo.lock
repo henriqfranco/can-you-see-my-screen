@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "can-you-see-my-screen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
@@ -898,11 +898,13 @@ dependencies = [
  "opus",
  "pipewire",
  "postcard",
+ "raw-window-handle",
  "serde",
  "tokio",
  "wasapi",
  "windows 0.62.2",
  "windows-capture 2.0.1",
+ "x11rb",
  "yuv",
 ]
 
