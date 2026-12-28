@@ -19,8 +19,10 @@ Get the latest version from the [releases page](../../releases/latest).
 your PC" the first time: click **More info**, then **Run anyway**.
 
 **Linux** (Ubuntu 24.04 or newer, or another distribution from the same period, with PipeWire): extract and run
-`./can-you-see-my-screen`. To have it in the applications menu, with its icon, run `./install.sh` once for each version
-you download.
+`./can-you-see-my-screen`. To have it in the applications menu, with its icon, run `./install.sh`.
+
+You only download it once: when there is a newer version, an **Update** button shows up at the top of the app when you
+open it. One click downloads the new version and restarts the app. Versions older than 0.4.0 don't have the button.
 
 ## Use
 
@@ -28,6 +30,7 @@ you download.
 2. Friends type the code and click **Join**.
 3. Anyone in the room clicks **Share screen**, picks the resolution, the frames per second and whether the computer's
    sound goes along, and then chooses a screen or window.
+4. Everyone else clicks the name marked **Live** to start watching, and **Stop watching** to leave the picture.
 
 While you share, **Change screen** switches to another screen or window without stopping: your friends keep seeing the
 current one until you choose. The button above it changes the resolution, frames per second and sound.
@@ -49,6 +52,8 @@ Linux desktop without XWayland, the window only stays on top if you choose that 
 - A screen smaller than the chosen resolution is sent at its own size, never enlarged.
 - Computers connect directly to each other and everything is encrypted. When a network doesn't allow that, traffic goes
   through the free public relays run by [iroh](https://www.iroh.computer), which limit speed.
+- The app remembers the last name you used, only on your computer.
+- When it opens, the app asks GitHub which version is the newest. It sends nothing about you or your rooms.
 - Anyone with the code can join, and whoever created the room and each friend can see each other's IP address. Only
   share codes with people you trust. Every new room gets a new code.
 
@@ -99,7 +104,8 @@ Set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, commit,
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-GitHub tests and builds both programs and publishes them on the releases page.
+GitHub tests and builds both programs and publishes them on the releases page. The app updates itself from the
+`update-*.gz` files there, so they must keep their names.
 
 ## License
 

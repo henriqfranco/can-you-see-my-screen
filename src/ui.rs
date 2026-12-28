@@ -34,6 +34,7 @@ use crate::{
     capture::{self, Capture, Event, Sound},
     on_top::{MARGIN, keep_on_top},
     room::{self, Down, Id, Incoming, Peer, RT, Room, Up},
+    saved_name, update,
     video::{self, Quality, Streamer},
 };
 
@@ -48,17 +49,20 @@ pub struct Main {
     share_sound: Arc<AtomicBool>,
     focus: FocusHandle,
     logo: Arc<Image>,
-    connecting: Option<Connecting>,
+    busy: Option<Busy>,
     error: Option<SharedString>,
+    /// The tag of a newer version, when there is one.
+    new_version: Option<String>,
     session: Option<Session>,
     pip: Option<WindowHandle<Pip>>,
     _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Connecting {
+enum Busy {
     Creating,
     Joining,
+    Updating,
 }
 
 /// Everything that exists while in a room. Dropping it ends capture, sound and video.
@@ -92,11 +96,27 @@ struct Share {
 
 impl Main {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("What your friends call you"));
+        let saved_name = saved_name::load();
+        let known = !saved_name.is_empty();
+        let name = cx
+            .new(|cx| InputState::new(window, cx).placeholder("What your friends call you").default_value(saved_name));
         let code = cx.new(|cx| InputState::new(window, cx).placeholder("XXXX-XXXX-XXXX"));
         let volume = Volume::new(1.0);
         let volume_slider = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.01).default_value(1.0));
-        name.update(cx, |name, cx| name.focus(window, cx));
+        let first = if known { &code } else { &name };
+        first.update(cx, |input, cx| input.focus(window, cx));
+        let check = RT.spawn(update::check());
+        cx.spawn(async move |this, cx| match check.await.unwrap_or_else(|error| Err(error.into())) {
+            Ok(tag) => {
+                _ = this.update(cx, |this, cx| {
+                    this.new_version = tag;
+                    cx.notify();
+                })
+            }
+            // Without internet, for example. The next start tries again.
+            Err(error) => eprintln!("looking for updates: {error:#}"),
+        })
+        .detach();
         let _subscriptions = vec![
             // Entering full screen hides the sidebar; if the focus was there, Esc and F11 would stop working.
             cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
@@ -120,8 +140,9 @@ impl Main {
             share_sound: Arc::new(AtomicBool::new(true)),
             focus: cx.focus_handle(),
             logo: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/logo-inverted.png").to_vec())),
-            connecting: None,
+            busy: None,
             error: None,
+            new_version: None,
             session: None,
             pip: None,
             _subscriptions,
@@ -132,20 +153,20 @@ impl Main {
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(name) = self.ready_name(window, cx) {
-            self.connect(Connecting::Creating, room::create(name), window, cx);
+            self.connect(Busy::Creating, room::create(name), window, cx);
         }
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.ready_name(window, cx) else { return };
         match room::normalize_code(&self.code.read(cx).value()) {
-            Some(code) => self.connect(Connecting::Joining, room::join(code, name), window, cx),
+            Some(code) => self.connect(Busy::Joining, room::join(code, name), window, cx),
             None => self.fail("The code has 12 letters and numbers, like K7QF-2MXP-9TRA.", cx),
         }
     }
 
     fn ready_name(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        if self.connecting.is_some() {
+        if self.busy.is_some() {
             return None;
         }
         let name = self.name.read(cx).value().trim().to_string();
@@ -153,6 +174,9 @@ impl Main {
             self.name.update(cx, |input, cx| input.focus(window, cx));
             self.fail("Enter your name first.", cx);
             return None;
+        }
+        if let Err(error) = saved_name::save(&name) {
+            eprintln!("saving the name: {error:#}");
         }
         Some(name)
     }
@@ -164,22 +188,46 @@ impl Main {
 
     fn connect(
         &mut self,
-        kind: Connecting,
+        kind: Busy,
         connection: impl Future<Output = Result<(Room, Incoming)>> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.connecting = Some(kind);
+        self.busy = Some(kind);
         self.error = None;
         cx.notify();
         let connection = RT.spawn(connection);
         cx.spawn_in(window, async move |this, cx| {
             let result = connection.await.unwrap_or_else(|error| Err(error.into()));
             this.update_in(cx, |this, window, cx| {
-                this.connecting = None;
+                this.busy = None;
                 match result {
                     Ok((room, incoming)) => this.enter(room, incoming, window, cx),
                     Err(error) => this.fail(error.to_string(), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Closes this version and opens the new one in its place.
+    fn update_app(&mut self, cx: &mut Context<Self>) {
+        let Some(tag) = self.new_version.clone().filter(|_| self.busy.is_none()) else { return };
+        self.busy = Some(Busy::Updating);
+        self.error = None;
+        cx.notify();
+        let install = RT.spawn(async move { update::install(&tag).await });
+        cx.spawn(async move |this, cx| {
+            let result = install.await.unwrap_or_else(|error| Err(error.into()));
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(()) => cx.quit(),
+                    Err(error) => {
+                        eprintln!("update: {error:#}");
+                        this.fail(format!("Couldn't update: {error}."), cx);
+                    }
                 }
             })
             .ok();
@@ -260,12 +308,9 @@ impl Main {
             Down::Room { you, peers } => {
                 session.you = you;
                 session.peers = peers;
-                let live = |id: Id| session.peers.iter().any(|p| p.id == id && p.sharing);
-                if !session.watching.is_some_and(live) {
-                    let next = session.peers.iter().find(|p| p.sharing && p.id != you).map(|p| p.id);
-                    if next != session.watching {
-                        self.watch(next, window, cx);
-                    }
+                // Watching only starts with a click on a name, never by itself.
+                if session.watching.is_some() && !session.watched().is_some_and(|p| p.sharing) {
+                    self.watch(None, window, cx);
                 }
                 cx.notify();
             }
@@ -522,7 +567,7 @@ impl Main {
     // ------------------------------------------------------------ drawing
 
     fn render_home(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.connecting.is_some();
+        let busy = self.busy.is_some();
         let muted = cx.theme().muted_foreground;
         let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
         v_flex().flex_1().items_center().justify_center().p_6().child(
@@ -551,7 +596,7 @@ impl Main {
                         .large()
                         .w_full()
                         .label("Create room")
-                        .loading(self.connecting == Some(Connecting::Creating))
+                        .loading(self.busy == Some(Busy::Creating))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                 )
@@ -571,7 +616,7 @@ impl Main {
                                         .outline()
                                         .large()
                                         .label("Join")
-                                        .loading(self.connecting == Some(Connecting::Joining))
+                                        .loading(self.busy == Some(Busy::Joining))
                                         .disabled(busy)
                                         .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
                                 ),
@@ -580,6 +625,22 @@ impl Main {
                 // The fixed height keeps the screen from jumping when an error shows up.
                 .child(div().h(px(48.)).text_sm().text_color(cx.theme().danger).children(self.error.clone()))
                 .child(div().text_xs().text_color(muted).child(concat!("Version ", env!("CARGO_PKG_VERSION")))),
+        )
+    }
+
+    /// Only outside a room, because updating restarts the app.
+    fn render_update(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tag = self.new_version.as_ref().filter(|_| self.session.is_none())?;
+        let updating = self.busy == Some(Busy::Updating);
+        Some(
+            Button::new("update")
+                .primary()
+                .xsmall()
+                .label(if updating { format!("Updating to {tag}…") } else { format!("Update to {tag}") })
+                .tooltip("Downloads the new version and restarts the app")
+                .loading(updating)
+                .disabled(self.busy.is_some())
+                .on_click(cx.listener(|this, _, _, cx| this.update_app(cx))),
         )
     }
 
@@ -672,8 +733,8 @@ impl Main {
     fn render_peer(&self, session: &Session, peer: &Peer, cx: &mut Context<Self>) -> impl IntoElement {
         let id = peer.id;
         let is_you = id == session.you;
-        let can_watch = peer.sharing && !is_you;
         let watching = session.watching == Some(id);
+        let can_watch = peer.sharing && !is_you && !watching;
         h_flex()
             .id(("peer", id))
             .px_2()
@@ -711,9 +772,14 @@ impl Main {
                 Some(_) if alone => {
                     ("Your screen is live", "Nobody has joined yet. Send the room code to your friends.")
                 }
-                Some(_) => ("Your screen is live", "Your friends can see it. Discord's sound is left out."),
+                Some(_) => {
+                    ("Your screen is live", "Your friends click your name to watch. Discord's sound is left out.")
+                }
                 _ if alone => ("Waiting for your friends", "Send them the room code so they can join."),
-                _ => ("Nobody is sharing", "When someone starts, their screen shows up here."),
+                _ if session.peers.iter().any(|p| p.sharing) => {
+                    ("A friend is sharing", "Click the name marked Live to start watching.")
+                }
+                _ => ("Nobody is sharing", "When someone starts, click their name to watch."),
             };
             return v_flex()
                 .size_full()
@@ -785,6 +851,13 @@ impl Main {
                             .tooltip("Full screen (F11)")
                             .accessibility_label("Full screen")
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx))),
+                    )
+                    .child(
+                        Button::new("stop-watching")
+                            .danger()
+                            .icon(Icon::from(IconName::EyeOff))
+                            .label("Stop watching")
+                            .on_click(cx.listener(|this, _, window, cx| this.watch(None, window, cx))),
                     ),
             )
         })
@@ -806,7 +879,7 @@ impl Render for Main {
                     this.toggle_fullscreen(window, cx);
                 }
             }))
-            .when(!fullscreen, |view| view.child(TitleBar::new()))
+            .when(!fullscreen, |view| view.child(TitleBar::new().children(self.render_update(cx))))
             .map(|view| match &self.session {
                 None => view.child(self.render_home(window, cx)),
                 Some(session) => view.child(

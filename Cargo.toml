@@ -1,6 +1,6 @@
 [package]
 name = "can-you-see-my-screen"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Share your screen with friends, with sound but without the Discord voices"
 license = "MIT"
@@ -10,7 +10,9 @@ anyhow = "1"
 blake3 = "1"
 bytes = "1"
 cpal = "0.18"
+dirs = "6"
 fast_image_resize = "6"
+flate2 = "1"
 gpui = "0.3"
 gpui-component = "1.1"
 gpui-kit-assets = "1.1"
@@ -22,6 +24,7 @@ openh264-sys2 = "0.9"
 opus = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 raw-window-handle = { version = "0.6", features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 yuv = "0.8"

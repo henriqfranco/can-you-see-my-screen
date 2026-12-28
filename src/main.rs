@@ -6,7 +6,9 @@ mod awake;
 mod capture;
 mod on_top;
 mod room;
+mod saved_name;
 mod ui;
+mod update;
 mod video;
 
 use std::sync::Arc;

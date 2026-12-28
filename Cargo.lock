@@ -877,15 +877,17 @@ dependencies = [
 
 [[package]]
 name = "can-you-see-my-screen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
  "blake3",
  "bytes",
  "cpal",
+ "dirs",
  "embed-resource",
  "fast_image_resize",
+ "flate2",
  "futures-util",
  "gpui",
  "gpui-component",
@@ -899,6 +901,7 @@ dependencies = [
  "pipewire",
  "postcard",
  "raw-window-handle",
+ "reqwest 0.13.5",
  "serde",
  "tokio",
  "wasapi",

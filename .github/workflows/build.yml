@@ -43,9 +43,12 @@ jobs:
           cd dist
           tar -czf can-you-see-my-screen-linux-x86_64.tar.gz can-you-see-my-screen install.sh icon.png LICENSE THIRD_PARTY_LICENSES.txt
           zip -9 can-you-see-my-screen-windows-x86_64.zip can-you-see-my-screen.exe LICENSE THIRD_PARTY_LICENSES.txt
+          # What the app downloads to update itself. The names are in src/update.rs.
+          gzip -9c can-you-see-my-screen > update-linux-x86_64.gz
+          gzip -9c can-you-see-my-screen.exe > update-windows-x86_64.gz
 
       - name: Publish
         if: github.ref_type == 'tag'
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/*.gz dist/*.zip --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
