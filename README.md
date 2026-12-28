@@ -22,7 +22,8 @@ your PC" the first time: click **More info**, then **Run anyway**.
 `./can-you-see-my-screen`. To have it in the applications menu, with its icon, run `./install.sh`.
 
 You only download it once: when there is a newer version, an **Update** button shows up at the top of the app when you
-open it. One click downloads the new version and restarts the app. Versions older than 0.4.0 don't have the button.
+open it. One click downloads the new version, showing how far it is, and restarts the app. On Windows the button only
+works from version 0.5.1 on: with an older one, download the app here once more.
 
 ## Use
 

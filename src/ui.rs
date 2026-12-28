@@ -8,9 +8,9 @@ use std::sync::{
 use anyhow::Result;
 use gpui::{
     Anchor, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, actions, black, div, img, point,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Render, RenderImage,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, actions, black, div, img, point,
     prelude::FluentBuilder as _, px, size, white,
 };
 use gpui_component::{
@@ -21,12 +21,13 @@ use gpui_component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     notification::Notification,
+    progress::Progress,
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
     v_flex, window_border,
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     audio::{self, AudioInput, Volume},
@@ -62,7 +63,8 @@ pub struct Main {
 enum Busy {
     Creating,
     Joining,
-    Updating,
+    /// How much of the new version was downloaded, up to 100.
+    Updating(u8),
 }
 
 /// Everything that exists while in a room. Dropping it ends capture, sound and video.
@@ -214,11 +216,20 @@ impl Main {
     /// Closes this version and opens the new one in its place.
     fn update_app(&mut self, cx: &mut Context<Self>) {
         let Some(tag) = self.new_version.clone().filter(|_| self.busy.is_none()) else { return };
-        self.busy = Some(Busy::Updating);
+        self.busy = Some(Busy::Updating(0));
         self.error = None;
         cx.notify();
-        let install = RT.spawn(async move { update::install(&tag).await });
+        let (progress, mut downloaded) = watch::channel(0);
+        let install = RT.spawn(async move { update::install(&tag, progress).await });
         cx.spawn(async move |this, cx| {
+            while downloaded.changed().await.is_ok() {
+                let percent = *downloaded.borrow_and_update();
+                this.update(cx, |this, cx| {
+                    this.busy = Some(Busy::Updating(percent));
+                    cx.notify();
+                })
+                .ok();
+            }
             let result = install.await.unwrap_or_else(|error| Err(error.into()));
             this.update(cx, |this, cx| {
                 this.busy = None;
@@ -628,17 +639,52 @@ impl Main {
 
     /// Only outside a room, because updating restarts the app.
     fn render_update(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let tag = self.new_version.as_ref().filter(|_| self.session.is_none())?;
-        let updating = self.busy == Some(Busy::Updating);
+        let updating = matches!(self.busy, Some(Busy::Updating(_)));
+        let tag = self.new_version.as_ref().filter(|_| self.session.is_none() && !updating)?;
         Some(
             Button::new("update")
                 .primary()
                 .xsmall()
-                .label(if updating { format!("Updating to {tag}…") } else { format!("Update to {tag}") })
+                .label(format!("Update to {tag}"))
                 .tooltip("Downloads the new version and restarts the app")
-                .loading(updating)
                 .disabled(self.busy.is_some())
                 .on_click(cx.listener(|this, _, _, cx| this.update_app(cx))),
+        )
+    }
+
+    /// Takes the place of the home screen, so that nobody wonders whether the click worked.
+    fn render_updating(&self, percent: u8, cx: &mut Context<Self>) -> impl IntoElement {
+        let tag = self.new_version.as_deref().unwrap_or_default();
+        let status = match percent {
+            0 => "Connecting…",
+            100 => "Installing…",
+            _ => "Downloading…",
+        };
+        v_flex().flex_1().items_center().justify_center().p_6().child(
+            v_flex()
+                .w(px(360.))
+                .gap_6()
+                .child(img(self.logo.clone()).w(px(128.)).h(px(113.)))
+                .child(div().text_2xl().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Updating to {tag}")))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(h_flex().justify_between().child(status).child(format!("{percent}%")))
+                        .child(
+                            Progress::new("progress")
+                                .value(percent.into())
+                                .color(cx.theme().primary)
+                                .loading(matches!(percent, 0 | 100))
+                                .accessibility_label("Update progress"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("The app restarts by itself when it's done."),
+                ),
         )
     }
 
@@ -882,6 +928,8 @@ impl Render for Main {
                     TitleBar::new().child(
                         h_flex()
                             .gap_2()
+                            // Otherwise Windows starts moving the window on the press, and the click never comes.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 Button::new("settings")
                                     .ghost()
@@ -895,9 +943,10 @@ impl Render for Main {
                     ),
                 )
             })
-            .map(|view| match &self.session {
-                None => view.child(self.render_home(window, cx)),
-                Some(session) => view.child(
+            .map(|view| match (&self.session, self.busy) {
+                (None, Some(Busy::Updating(percent))) => view.child(self.render_updating(percent, cx)),
+                (None, _) => view.child(self.render_home(window, cx)),
+                (Some(session), _) => view.child(
                     h_flex()
                         .flex_1()
                         .min_h_0()

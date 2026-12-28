@@ -4,6 +4,7 @@ use std::{env, fs, io::Read as _, path::Path, process::Command, sync::Arc, time:
 
 use anyhow::{Context as _, Result};
 use flate2::read::GzDecoder;
+use tokio::sync::watch;
 
 const RELEASES: &str = "https://github.com/henriqfranco/can-you-see-my-screen/releases";
 
@@ -16,9 +17,9 @@ pub async fn check() -> Result<Option<String>> {
     Ok(Some(newest().await?).filter(|tag| is_newer(tag, env!("CARGO_PKG_VERSION"))))
 }
 
-/// Downloads that version, puts it in this program's place and opens it.
-pub async fn install(tag: &str) -> Result<()> {
-    let program = download(tag).await.context("the download failed")?;
+/// Downloads that version, puts it in this program's place and opens it. `progress` is the download's, up to 100.
+pub async fn install(tag: &str, progress: watch::Sender<u8>) -> Result<()> {
+    let program = download(tag, &progress).await.context("the download failed")?;
     let path = env::current_exe()?;
     replace(&path, &program).context("the program's folder can't be changed")?;
     Command::new(path).spawn().context("the new version didn't open")?;
@@ -31,9 +32,16 @@ async fn newest() -> Result<String> {
     Ok(page.url().path().rsplit('/').next().unwrap_or_default().to_string())
 }
 
-async fn download(tag: &str) -> Result<Vec<u8>> {
+async fn download(tag: &str, progress: &watch::Sender<u8>) -> Result<Vec<u8>> {
     let file = format!("{RELEASES}/download/{tag}/update-{}-{}.gz", env::consts::OS, env::consts::ARCH);
-    let packed = client()?.get(file).send().await?.error_for_status()?.bytes().await?;
+    let mut answer = client()?.get(file).send().await?.error_for_status()?;
+    // Without a size, the progress just stays at zero.
+    let size = answer.content_length().unwrap_or(u64::MAX).max(1);
+    let mut packed = Vec::new();
+    while let Some(part) = answer.chunk().await? {
+        packed.extend_from_slice(&part);
+        progress.send_replace((packed.len() as u64 * 100 / size) as u8);
+    }
     let mut program = Vec::new();
     GzDecoder::new(&packed[..]).read_to_end(&mut program)?;
     Ok(program)
