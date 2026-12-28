@@ -34,7 +34,7 @@ use crate::{
     capture::{self, Capture, Event, Sound},
     on_top::{MARGIN, keep_on_top},
     room::{self, Down, Id, Incoming, Peer, RT, Room, Up},
-    saved_name, update,
+    saved, settings, update,
     video::{self, Quality, Streamer},
 };
 
@@ -96,7 +96,7 @@ struct Share {
 
 impl Main {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved_name = saved_name::load();
+        let saved_name = saved::load(saved::NAME);
         let known = !saved_name.is_empty();
         let name = cx
             .new(|cx| InputState::new(window, cx).placeholder("What your friends call you").default_value(saved_name));
@@ -175,7 +175,7 @@ impl Main {
             self.fail("Enter your name first.", cx);
             return None;
         }
-        if let Err(error) = saved_name::save(&name) {
+        if let Err(error) = saved::save(saved::NAME, &name) {
             eprintln!("saving the name: {error:#}");
         }
         Some(name)
@@ -468,11 +468,9 @@ impl Main {
                         .child(
                             h_flex()
                                 .justify_between()
-                                .child(
-                                    v_flex()
-                                        .child("Share your computer's sound")
-                                        .child(note("Discord's sound is always left out.".into())),
-                                )
+                                .child(v_flex().child("Share your computer's sound").child(note(
+                                    "Discord is always left out. Leave out other apps in Settings.".into(),
+                                )))
                                 .child(
                                     Switch::new("sound")
                                         .checked(this.share_sound.load(Relaxed))
@@ -879,7 +877,24 @@ impl Render for Main {
                     this.toggle_fullscreen(window, cx);
                 }
             }))
-            .when(!fullscreen, |view| view.child(TitleBar::new().children(self.render_update(cx))))
+            .when(!fullscreen, |view| {
+                view.child(
+                    TitleBar::new().child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("settings")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::from(IconName::Settings))
+                                    .label("Settings")
+                                    .tooltip("Choose which apps your friends hear")
+                                    .on_click(|_, window, cx| settings::open(window, cx)),
+                            )
+                            .children(self.render_update(cx)),
+                    ),
+                )
+            })
             .map(|view| match &self.session {
                 None => view.child(self.render_home(window, cx)),
                 Some(session) => view.child(

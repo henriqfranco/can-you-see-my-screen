@@ -1,13 +1,15 @@
-//! Captures the screen and the computer's sound, without Discord's sound or this app's own.
+//! Captures the screen and the computer's sound, without Discord, this app and the apps the person left out.
+
+use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Capture, Sound, start, start_sound};
+pub use linux::{Capture, Sound, start, start_sound, watch_apps};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Capture, Sound, start, start_sound};
+pub use windows::{Capture, Sound, start, start_sound, watch_apps};
 
 /// What can happen while sharing.
 pub enum Event {
@@ -35,9 +37,49 @@ const BLOCKED: [&str; 12] = [
     "voicemeeter",
 ];
 
-pub fn is_blocked(program: &str) -> bool {
+/// Apps the person chose to leave out. Changes also apply to a share in progress.
+static LEFT_OUT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// An app with sound open, for the settings screen.
+#[derive(Clone)]
+pub struct App {
+    pub name: String,
+    /// Left out no matter what the person chooses.
+    pub always_out: bool,
+    /// How loud it is right now, from 0 to 1.
+    pub level: f32,
+}
+
+/// How often `watch_apps` reports. PipeWire can take up to 46 ms to deliver sound: any faster would show false gaps.
+const TICK: Duration = Duration::from_millis(50);
+
+fn is_always_out(program: &str) -> bool {
     let program = program.to_lowercase();
     BLOCKED.iter().any(|name| program.contains(name))
+}
+
+pub fn is_left_out(program: &str) -> bool {
+    LEFT_OUT.lock().unwrap().iter().any(|name| name.eq_ignore_ascii_case(app_name(program)))
+}
+
+fn is_blocked(program: &str) -> bool {
+    is_always_out(program) || is_left_out(program)
+}
+
+pub fn leave_out(app: &str, out: bool) {
+    let mut left_out = LEFT_OUT.lock().unwrap();
+    left_out.retain(|name| !name.eq_ignore_ascii_case(app));
+    if out {
+        left_out.insert(app.into());
+    }
+}
+
+pub fn left_out() -> BTreeSet<String> {
+    LEFT_OUT.lock().unwrap().clone()
+}
+
+fn app_name(program: &str) -> &str {
+    program.strip_suffix(".exe").unwrap_or(program)
 }
 
 /// A Windows process: (pid, parent's pid, executable name).
@@ -45,7 +87,7 @@ pub fn is_blocked(program: &str) -> bool {
 pub type Process = (u32, u32, String);
 
 /// Windows captures sound by process tree. Picks which trees to capture, given who has audio open:
-/// never a tree inside another one, and never one that contains Discord or this app.
+/// never a tree inside another one, and never one that contains Discord, this app or one the person left out.
 #[cfg(any(windows, test))]
 pub fn trees_to_capture(playing: &[u32], processes: &[Process], own: u32) -> Vec<u32> {
     let ancestors = |pid: u32| {
@@ -95,6 +137,16 @@ mod tests {
         for name in ["zen", "firefox.exe", "Minecraft", "vlc", ""] {
             assert!(!is_blocked(name), "{name}");
         }
+    }
+
+    #[test]
+    fn leaves_out_exactly_the_chosen_app() {
+        leave_out("Tunes", true);
+        assert!(is_blocked("tunes") && is_blocked("Tunes.exe") && !is_blocked("tunes-helper"));
+        let processes = [(10, 1, "launcher.exe".into()), (11, 10, "Tunes.exe".into()), (12, 10, "game.exe".into())];
+        assert_eq!(trees_to_capture(&[10, 11, 12], &processes, 99), [12]); // the launcher's tree would bring it along
+        leave_out("tunes", false);
+        assert!(!is_blocked("Tunes"));
     }
 
     #[test]

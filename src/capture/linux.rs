@@ -43,7 +43,7 @@ use pipewire::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Event, is_blocked};
+use super::{App, Event, TICK, app_name, is_always_out, is_blocked};
 use crate::{
     audio::{AudioInput, RATE},
     room::RT,
@@ -112,13 +112,45 @@ pub async fn start(video: FrameInput, events: mpsc::UnboundedSender<Event>) -> R
 }
 
 /// A screen without sound is still worth sharing, so a failure here doesn't end the share.
-pub fn start_sound(audio: AudioInput, events: mpsc::UnboundedSender<Event>) -> Sound {
+pub fn start_sound(mut audio: AudioInput, events: mpsc::UnboundedSender<Event>) -> Sound {
     run_loop(
-        move |main_loop| capture_audio(main_loop, audio),
+        move |main_loop| capture_audio(main_loop, Mixer::default(), move |samples| audio.push(samples), |_| {}),
         move |result| {
             if let Err(error) = result {
                 eprintln!("sound capture: {error:#}");
                 events.send(Event::NoSound).ok();
+            }
+        },
+    )
+}
+
+/// Reports the apps with sound open and how loud each one is, until dropped.
+pub fn watch_apps(apps: mpsc::UnboundedSender<Vec<App>>) -> Sound {
+    run_loop(
+        move |main_loop| {
+            let levels = Rc::new(RefCell::new([0_f32; METERS]));
+            let heard = levels.clone();
+            capture_audio(
+                main_loop,
+                Mixer { meters: vec![None; METERS], ..Default::default() },
+                move |samples| {
+                    let mut levels = heard.borrow_mut();
+                    for frame in samples.as_chunks::<METERS>().0 {
+                        levels.iter_mut().zip(frame).for_each(|(level, sample)| *level = level.max(sample.abs()));
+                    }
+                },
+                move |mixer| {
+                    let mut levels = levels.borrow_mut();
+                    let measured = mixer.meters.iter().zip(levels.iter());
+                    apps.send(measured.filter_map(|(node, level)| mixer.app((*node)?, *level)).collect()).ok();
+                    // Fades instead of dropping to zero, in case the next sound arrives a little late.
+                    levels.iter_mut().for_each(|level| *level *= 0.5);
+                },
+            )
+        },
+        |result| {
+            if let Err(error) = result {
+                eprintln!("measuring the apps' sound: {error:#}");
             }
         },
     )
@@ -310,6 +342,9 @@ struct Port {
     channel: String,
 }
 
+/// How many players the settings screen can measure at the same time.
+const METERS: usize = 32;
+
 /// Keeps the sound of every allowed program, and only those, linked to our capture.
 #[derive(Default)]
 struct Mixer {
@@ -318,24 +353,61 @@ struct Mixer {
     clients: HashMap<u32, Identity>,
     ports: HashMap<u32, Port>,
     links: HashMap<(u32, u32), Link>,
+    /// To measure every program instead of mixing the allowed ones: the player on each channel of our capture.
+    meters: Vec<Option<u32>>,
 }
 
 impl Mixer {
+    /// The process and every name of whoever plays through a node, starting with the program's own file.
+    fn who(&self, node: u32) -> Option<(Option<u32>, Vec<&str>)> {
+        let player = self.players.get(&node)?;
+        let client = player.client.and_then(|id| self.clients.get(&id))?;
+        Some((player.pid.or(client.pid), client.names.iter().chain(&player.names).map(String::as_str).collect()))
+    }
+
     /// When in doubt about who it is, does not capture: a missing sound is better than leaking Discord.
     fn allowed(&self, node: u32) -> bool {
-        let Some(player) = self.players.get(&node) else { return false };
-        let Some(client) = player.client.and_then(|id| self.clients.get(&id)) else { return false };
-        let pid = player.pid.or(client.pid);
-        pid.is_some_and(|pid| pid != std::process::id())
-            && !player.names.iter().chain(&client.names).any(|name| is_blocked(name))
+        self.who(node).is_some_and(|(pid, names)| {
+            pid.is_some_and(|pid| pid != std::process::id()) && !names.into_iter().any(is_blocked)
+        })
+    }
+
+    fn app(&self, node: u32, level: f32) -> Option<App> {
+        let (pid, names) = self.who(node)?;
+        // Under Wine every program has the same file; the name it gives itself tells them apart.
+        let name = names.iter().find(|name| !name.starts_with("wine"))?;
+        let always_out =
+            pid.is_none_or(|pid| pid == std::process::id()) || names.iter().any(|name| is_always_out(name));
+        Some(App { name: app_name(name).into(), always_out, level })
+    }
+
+    fn wants(&self, output: &Port, input: &Port) -> bool {
+        if self.meters.is_empty() {
+            return self.allowed(output.node) && feeds(&output.channel, &input.channel);
+        }
+        let meter = self.meters.iter().position(|node| *node == Some(output.node));
+        meter.is_some_and(|meter| input.channel == format!("AUX{meter}"))
+    }
+
+    fn assign_meters(&mut self) {
+        for meter in &mut self.meters {
+            meter.take_if(|node| !self.players.contains_key(node));
+        }
+        for &node in self.players.keys() {
+            if !self.meters.contains(&Some(node))
+                && let Some(free) = self.meters.iter_mut().find(|meter| meter.is_none())
+            {
+                *free = Some(node);
+            }
+        }
     }
 
     fn connect(&mut self, core: &CoreRc) {
         let Some(own) = self.own_node else { return };
         let mut missing = Vec::new();
-        for (&from, output) in self.ports.iter().filter(|(_, p)| p.output && self.allowed(p.node)) {
+        for (&from, output) in self.ports.iter().filter(|(_, p)| p.output && self.players.contains_key(&p.node)) {
             for (&to, input) in self.ports.iter().filter(|(_, p)| !p.output && p.node == own) {
-                if feeds(&output.channel, &input.channel) && !self.links.contains_key(&(from, to)) {
+                if self.wants(output, input) && !self.links.contains_key(&(from, to)) {
                     missing.push((output.node, from, to));
                 }
             }
@@ -353,13 +425,16 @@ impl Mixer {
         }
     }
 
-    /// Unlinks whoever is no longer allowed (the name may arrive after the sound).
+    /// Unlinks whoever is no longer allowed: the name may arrive after the sound, or the person may leave it out.
     fn refresh(&mut self, core: &CoreRc) {
+        self.assign_meters();
         let keep: Vec<_> = self
             .links
             .keys()
             .copied()
-            .filter(|(from, _)| self.ports.get(from).is_some_and(|p| self.allowed(p.node)))
+            .filter(|(from, to)| {
+                self.ports.get(from).zip(self.ports.get(to)).is_some_and(|(output, input)| self.wants(output, input))
+            })
             .collect();
         self.links.retain(|key, _| keep.contains(key));
         self.connect(core);
@@ -382,10 +457,20 @@ enum Watched {
     Client(ClientListener, Client),
 }
 
-fn capture_audio(main_loop: &MainLoopRc, mut audio: AudioInput) -> Result<()> {
+/// `heard` gets the samples: in stereo or, when measuring, with one channel for each meter.
+fn capture_audio(
+    main_loop: &MainLoopRc,
+    mixer: Mixer,
+    mut heard: impl FnMut(&[f32]) + 'static,
+    on_tick: impl Fn(&Mixer) + 'static,
+) -> Result<()> {
     let context = ContextRc::new(main_loop, None)?;
     let core = context.connect_rc(None)?;
-    let mixer = Rc::new(RefCell::new(Mixer::default()));
+    let channels = match mixer.meters.len() {
+        0 => vec![spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR],
+        meters => (0..meters as u32).map(|meter| spa::sys::SPA_AUDIO_CHANNEL_AUX0 + meter).collect(),
+    };
+    let mixer = Rc::new(RefCell::new(mixer));
 
     let stream = StreamRc::new(
         core.clone(),
@@ -406,7 +491,7 @@ fn capture_audio(main_loop: &MainLoopRc, mut audio: AudioInput) -> Result<()> {
                 let mut mixer = own_mixer.borrow_mut();
                 mixer.own_node = Some(stream.node_id());
                 mixer.connect(&own_core);
-            } else if matches!(new, StreamState::Error(_)) {
+            } else if matches!(new, StreamState::Error(_) | StreamState::Unconnected) {
                 quit.quit();
             }
         })
@@ -416,7 +501,7 @@ fn capture_audio(main_loop: &MainLoopRc, mut audio: AudioInput) -> Result<()> {
             let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
             let Some(bytes) = data.data().and_then(|d| d.get(offset..offset + size)) else { return };
             let samples: Vec<f32> = bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-            audio.push(&samples);
+            heard(&samples);
         })
         .register()?;
 
@@ -493,12 +578,20 @@ fn capture_audio(main_loop: &MainLoopRc, mut audio: AudioInput) -> Result<()> {
         })
         .register();
 
+    let (ticking_mixer, ticking_core) = (mixer.clone(), core.clone());
+    let timer = main_loop.loop_().add_timer(move |_| {
+        let mut mixer = ticking_mixer.borrow_mut();
+        mixer.refresh(&ticking_core);
+        on_tick(&mixer);
+    });
+    timer.update_timer(Some(TICK), Some(TICK)).into_result()?;
+
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::F32LE);
     info.set_rate(RATE);
-    info.set_channels(2);
+    info.set_channels(channels.len() as u32);
     let mut position = [0; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
-    position[..2].copy_from_slice(&[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR]);
+    position[..channels.len()].copy_from_slice(&channels);
     info.set_position(position);
     let format = pod(Object {
         type_: SpaTypes::ObjectParamFormat.as_raw(),
@@ -507,8 +600,8 @@ fn capture_audio(main_loop: &MainLoopRc, mut audio: AudioInput) -> Result<()> {
     });
     stream.connect(Direction::Input, None, StreamFlags::MAP_BUFFERS, &mut [Pod::from_bytes(&format).unwrap()])?;
     main_loop.run();
-    if matches!(stream.state(), StreamState::Error(_)) {
-        bail!("PipeWire refused the capture");
+    if matches!(stream.state(), StreamState::Error(_) | StreamState::Unconnected) {
+        bail!("PipeWire refused the capture or closed the connection");
     }
     Ok(())
 }
@@ -539,6 +632,28 @@ mod tests {
         mixer.players.insert(60, identity(Some(99), Some(own + 1), "client not known yet"));
         let allowed: Vec<u32> = [10, 20, 30, 40, 50, 60, 70].into_iter().filter(|n| mixer.allowed(*n)).collect();
         assert_eq!(allowed, [10]);
+    }
+
+    #[test]
+    fn every_player_gets_a_meter_of_its_own() {
+        let port = |node, channel: &str| Port { node, output: true, channel: channel.into() };
+        let mut mixer = Mixer { meters: vec![None; 2], ..Default::default() };
+        mixer
+            .clients
+            .insert(1, Identity { names: vec!["wine64-preloader".into(), "Game.exe".into()], ..Default::default() });
+        mixer.players.insert(10, identity(Some(1), Some(7), "stream"));
+        mixer.players.insert(20, identity(Some(1), None, "WEBRTC VoiceEngine"));
+        mixer.assign_meters();
+        let meter = mixer.meters.iter().position(|node| *node == Some(20)).unwrap();
+        assert!(mixer.wants(&port(20, "FR"), &port(0, &format!("AUX{meter}"))));
+        assert!(!mixer.wants(&port(20, "FR"), &port(0, &format!("AUX{}", 1 - meter))));
+        let app = |node| mixer.app(node, 0.0).map(|app| (app.name, app.always_out)).unwrap();
+        assert_eq!((app(10), app(20)), (("Game".into(), false), ("Game".into(), true)));
+
+        mixer.players.remove(&10);
+        mixer.players.insert(30, identity(None, None, "")); // takes the free meter; the others stay where they are
+        mixer.assign_meters();
+        assert_eq!((mixer.meters[meter], mixer.meters[1 - meter]), (Some(20), Some(30)));
     }
 
     #[test]

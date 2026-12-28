@@ -13,7 +13,8 @@ use std::{
 use anyhow::{Result, anyhow};
 use tokio::sync::{mpsc, oneshot};
 use wasapi::{
-    AudioClient, Device, DeviceEnumerator, Direction, SampleType, SessionState, StreamMode, WaveFormat, initialize_mta,
+    AudioClient, AudioMeterInformation, AudioSessionControl, Device, DeviceEnumerator, Direction, SampleType,
+    SessionState, StreamMode, WaveFormat, initialize_mta,
 };
 use windows::Win32::{
     Foundation::{CloseHandle, LPARAM, WPARAM},
@@ -36,7 +37,7 @@ use windows_capture::{
     },
 };
 
-use super::{Event, Process, trees_to_capture};
+use super::{App, Event, Process, TICK, app_name, is_always_out, left_out, trees_to_capture};
 use crate::{
     audio::{AudioInput, Buffer, RATE},
     video::{FrameInput, RawFrame},
@@ -100,6 +101,18 @@ pub fn start_sound(audio: AudioInput, events: mpsc::UnboundedSender<Event>) -> S
     sound
 }
 
+/// Reports the apps with sound open and how loud each one is, until dropped.
+pub fn watch_apps(apps: mpsc::UnboundedSender<Vec<App>>) -> Sound {
+    let sound = Sound(Default::default());
+    let stop = sound.0.clone();
+    thread::spawn(move || {
+        if let Err(error) = measure_apps(&apps, &stop) {
+            eprintln!("measuring the apps' sound: {error:#}");
+        }
+    });
+    sound
+}
+
 struct Screen(FrameInput);
 
 impl GraphicsCaptureApiHandler for Screen {
@@ -144,13 +157,16 @@ fn capture_audio(mut audio: AudioInput, stop: &AtomicBool, events: &mpsc::Unboun
     initialize_mta().ok()?;
     let mut sources: HashMap<u32, Source> = HashMap::new();
     let mut last_scan: Option<Instant> = None;
+    let mut chosen = left_out();
     let started = Instant::now();
     let mut sent: u64 = 0;
     while !stop.load(Relaxed) {
-        if last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+        let changed = std::mem::replace(&mut chosen, left_out()) != chosen;
+        if changed || last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             last_scan = Some(Instant::now());
             // The audio service can fail for a moment; the next round tries again.
-            let playing = playing_processes().unwrap_or_default();
+            let playing: Vec<u32> =
+                sessions().unwrap_or_default().iter().filter_map(|session| session.get_process_id().ok()).collect();
             let wanted = trees_to_capture(&playing, &processes()?, std::process::id());
             sources.retain(|pid, _| wanted.contains(pid));
             for pid in wanted {
@@ -207,23 +223,51 @@ fn capture_tree(pid: u32, buffer: &Mutex<Buffer>, stop: &AtomicBool) -> Result<(
     Ok(())
 }
 
-/// Processes with audio open on any sound output.
-fn playing_processes() -> Result<Vec<u32>, Failure> {
-    let mut pids = Vec::new();
+fn measure_apps(apps: &mpsc::UnboundedSender<Vec<App>>, stop: &AtomicBool) -> Result<()> {
+    initialize_mta().ok()?;
+    let mut players: Vec<(App, Option<AudioMeterInformation>)> = Vec::new();
+    let mut last_scan: Option<Instant> = None;
+    while !stop.load(Relaxed) {
+        if last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            last_scan = Some(Instant::now());
+            let processes = processes()?;
+            let player = |session: AudioSessionControl| {
+                // Process 0 stands for the system's own sounds.
+                let pid = session.get_process_id().ok().filter(|pid| *pid != 0)?;
+                let name = &processes.iter().find(|p| p.0 == pid)?.2;
+                let always_out = pid == std::process::id() || is_always_out(name);
+                let app = App { name: app_name(name).into(), always_out, level: 0.0 };
+                Some((app, session.get_audiometerinformation().ok()))
+            };
+            players = sessions().unwrap_or_default().into_iter().filter_map(player).collect();
+        }
+        let measure = |(app, meter): &(App, Option<AudioMeterInformation>)| App {
+            level: meter.as_ref().and_then(|meter| meter.get_peak_value().ok()).unwrap_or(0.0),
+            ..app.clone()
+        };
+        apps.send(players.iter().map(measure).collect()).ok();
+        thread::sleep(TICK);
+    }
+    Ok(())
+}
+
+/// Whoever has audio open on any sound output.
+fn sessions() -> Result<Vec<AudioSessionControl>, Failure> {
+    let mut open = Vec::new();
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     for index in 0..devices.get_nbr_devices()? {
         // A device that fails, such as one being unplugged, must not silence the others.
-        devices.get_device_at_index(index).map_err(Failure::from).and_then(|d| add_playing(&d, &mut pids)).ok();
+        devices.get_device_at_index(index).map_err(Failure::from).and_then(|d| add_sessions(&d, &mut open)).ok();
     }
-    Ok(pids)
+    Ok(open)
 }
 
-fn add_playing(device: &Device, pids: &mut Vec<u32>) -> Result<(), Failure> {
+fn add_sessions(device: &Device, open: &mut Vec<AudioSessionControl>) -> Result<(), Failure> {
     let sessions = device.get_iaudiosessionmanager()?.get_audiosessionenumerator()?;
     for index in 0..sessions.get_count()? {
         let session = sessions.get_session(index)?;
         if !matches!(session.get_state()?, SessionState::Expired) {
-            pids.push(session.get_process_id()?);
+            open.push(session);
         }
     }
     Ok(())

@@ -35,6 +35,9 @@ open it. One click downloads the new version and restarts the app. Versions olde
 While you share, **Change screen** switches to another screen or window without stopping: your friends keep seeing the
 current one until you choose. The button above it changes the resolution, frames per second and sound.
 
+**Settings**, at the top of the app, lists the apps with sound open, each with its live sound wave to tell which is
+which. Turn off the ones your friends shouldn't hear, even in the middle of a share. Discord is always off.
+
 While you watch, the **Picture in Picture** button, next to the full screen one, moves the picture to a small window
 that stays above everything else. Drag it anywhere and resize it by its edges; close it to bring the picture back. On a
 Linux desktop without XWayland, the window only stays on top if you choose that in its menu (`Alt` + `Space` on GNOME).
@@ -43,7 +46,8 @@ Linux desktop without XWayland, the window only stays on top if you choose that 
 
 ## Good to know
 
-- **Discord in the browser is not left out**, because the system sees that sound as the browser's. Use the Discord app.
+- **Discord in the browser is not left out**, because the system sees that sound as the browser's. Use the Discord app,
+  or turn the whole browser off in Settings.
 - On Linux, a program the app can't identify stays silent in the share, so Discord never leaks.
 - On Windows, Microsoft only guarantees separating sound by program from Windows 11 on.
 - Each person watching uses about 10 Mbps at 1080p and 60 fps, from 2 Mbps at 720p and 15 fps to 16 Mbps at 1440p and
@@ -52,7 +56,7 @@ Linux desktop without XWayland, the window only stays on top if you choose that 
 - A screen smaller than the chosen resolution is sent at its own size, never enlarged.
 - Computers connect directly to each other and everything is encrypted. When a network doesn't allow that, traffic goes
   through the free public relays run by [iroh](https://www.iroh.computer), which limit speed.
-- The app remembers the last name you used, only on your computer.
+- The app remembers the last name you used and the apps you turned off, only on your computer.
 - When it opens, the app asks GitHub which version is the newest. It sends nothing about you or your rooms.
 - Anyone with the code can join, and whoever created the room and each friend can see each other's IP address. Only
   share codes with people you trust. Every new room gets a new code.

@@ -6,7 +6,8 @@ mod awake;
 mod capture;
 mod on_top;
 mod room;
-mod saved_name;
+mod saved;
+mod settings;
 mod ui;
 mod update;
 mod video;
@@ -49,6 +50,7 @@ fn main() {
     app.run(|cx: &mut App| {
         gpui_component::init(cx);
         ui::init(cx);
+        settings::load();
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::update(cx, |theme| {
             let near_black = rgb(0x0b0812).into();
